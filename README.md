@@ -38,9 +38,14 @@ and serves those markers to other apps.
   .nfo keeps the file's own numbers); if it matches none, nothing is written
   for that episode and the activity log says why. Files without a title in
   their name are matched by number.
-- **Find intros** in TV episodes, using chapter markers or by comparing audio
-  fingerprints across a season. This is BackScore's detector. Results are kept
-  in `/data/markers.json` and served by the marker API.
+- **Find intros and end credits** in TV episodes. Intros: chapter markers, or
+  the stretch of audio that repeats across a season's openings (BackScore's
+  detector). Credits: chapter markers; credits rolling on true black near the
+  end (found from keyframes, so dark scenes don't count); or, failing that, the
+  closing theme that repeats across episodes. The credits marker ends where the
+  credits do, so a scene after the credits isn't skipped. Results are kept in
+  `/data/markers.json`, written into each episode's `.nfo` and served by the
+  marker API.
 
 | Item | Files |
 |---|---|
@@ -77,7 +82,7 @@ for you to pick). Folders named `Compilations`, `Various Artists` or
 allows one request a second and is sometimes overloaded; albums it can't
 answer for are retried on the next run.
 
-Not in this version: recap and credits markers, renaming files, editing
+Not in this version: recap markers, renaming files, editing
 metadata by hand, and sending markers to Jellyfin.
 
 ## Markers in the .nfo files
@@ -89,6 +94,7 @@ of the file stays as it was:
 ```xml
 <curator>
   <intro start="0.0" end="31.3" source="detected"/>
+  <credits start="2712.1" end="2731.2" source="detected"/>
 </curator>
 ```
 
@@ -96,7 +102,8 @@ Other apps (BackScore) read the marker straight from the `.nfo`, without
 talking to Curator, and Kodi and Jellyfin ignore the block. If another tool
 rewrites an `.nfo` and drops the block, Curator's next library scan puts it
 back. If Curator's own data is lost, markers found in `.nfo` files are taken
-back in. Recap and credits markers will go in the same block.
+back in. Either line is left out when that marker wasn't found. A recap marker
+will go in the same block.
 
 ## Marker API
 
@@ -104,8 +111,9 @@ BackScore and other apps can read markers with the key shown in Settings,
 sent as an `X-Api-Key` header (or `?api_key=`). No sign-in is needed.
 
 - `GET /api/markers?path=shows/Chucky/Season 01/Chucky - S01E01 - ….mkv`
-  returns `{"intro": {"start": 31.2, "end": 92.4, "source": "detected"}, "recap": null, "credits": null, …}`
-- `GET /api/markers/all` returns `{"markers": {"<path>": {"start", "end", "source"}, …}}`
+  returns `{"intro": {"start": 31.2, "end": 92.4, "source": "detected"}, "recap": null, "credits": {"start": 1268.4, "end": 1302.0, "source": "detected"}, …}`
+- `GET /api/markers/all` returns `{"markers": {"<path>": {"start", "end", "source", "credits": {…} or null}, …}}`
+  (the intro's fields stay at the top level, as before; they're null when only credits were found)
 
 Paths are relative to the TV folder. Mount the same host folder in both
 apps (e.g. `/mnt/user/television`) so the paths match BackScore's.

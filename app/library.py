@@ -186,9 +186,10 @@ MARKER_BLOCK_RE = re.compile(r"<curator>(.*?)</curator>", re.S)
 
 
 def nfo_markers(p: Path) -> dict:
-    """Markers Curator stored in an episode .nfo: {"intro": {"start", "end", "source"}}.
+    """Markers Curator stored in an episode .nfo: {"intro": {"start", "end", "source"}, "credits": {…}}.
     The block sits inside the (first) <episodedetails>:
-        <curator><intro start="0.0" end="31.3" source="detected"/></curator>"""
+        <curator><intro start="0.0" end="31.3" source="detected"/>
+                 <credits start="1268.4" end="1302.0" source="detected"/></curator>"""
     try:
         m = MARKER_BLOCK_RE.search(p.read_text(errors="replace"))
         block = ET.fromstring(f"<curator>{m.group(1)}</curator>") if m else None
@@ -452,11 +453,12 @@ def scan_episodes(show_dir: Path, tv_root: Path, broken: list | None = None, tit
                 has_thumb = any(is_image(t) for t in thumbs)
                 if not has_thumb:
                     broken.extend(t.relative_to(tv_root).as_posix() for t in thumbs)
+                marks = nfo_markers(nfo) if has_nfo else {}
                 eps.append({
                     "path": e.relative_to(tv_root).as_posix(),
                     "season": s, "episode": n, "episode_end": n2,
                     "has_nfo": has_nfo, "has_thumb": has_thumb,
-                    "nfo_intro": nfo_markers(nfo).get("intro") if has_nfo else None,
+                    "nfo_intro": marks.get("intro"), "nfo_credits": marks.get("credits"),
                 })
 
     walk(show_dir, None, 0)

@@ -106,7 +106,7 @@
   .eps { width: 100%; table-layout: fixed; }
   .eps th:nth-child(1), .eps td:nth-child(1) { width: 74px; }
   .eps th:nth-child(3), .eps th:nth-child(4) { width: 52px; }
-  .eps th:nth-child(5) { width: 140px; }
+  .eps th:nth-child(5), .eps th:nth-child(6) { width: 118px; }
   .eps td:nth-child(2) { overflow-wrap: anywhere; }
   #drawer { overflow-x: hidden; }
   #drawer .body { overflow-wrap: anywhere; }
@@ -201,7 +201,7 @@
       <button id="bMatch" disabled title="Look up each selected item on TMDB without writing anything">Find matches</button>
       <button id="bWrite" class="primary" disabled title="Match if needed, then write any missing .nfo files and artwork">Write missing files</button>
       <button id="bReplace" disabled title="Rewrite every .nfo and artwork file, replacing what is there">Replace all files</button>
-      <button id="bIntros" disabled hidden title="Find intro markers for every season of the selected shows">Detect intros</button>
+      <button id="bIntros" disabled hidden title="Find intro and end-credits markers for every season of the selected shows">Detect intros &amp; credits</button>
     </div>
     </div>
     <table>
@@ -241,7 +241,7 @@
         <input type="password" id="sLidarrKey" placeholder="Lidarr → Settings → General → API Key" autocomplete="off">
       </label>
       <h3 style="margin:8px 0 -6px">Library</h3>
-      <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros automatically after writing a show's files</label>
+      <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros and credits automatically after writing a show's files</label>
       <label class="row-flex"><input type="checkbox" class="chk" id="sAuto"> Fill in missing files automatically after each scan</label>
       <p class="help" style="margin:-12px 0 0">Writes the missing .nfo files and artwork of every title Curator can match with confidence, so new downloads get theirs within one rescan. Titles that need a match picked are left for you. Existing files are never replaced.</p>
       <label>Rescan the library every
@@ -456,7 +456,7 @@ $("#bReplace").onclick = () => {
   if (!confirm(`Replace the .nfo files and artwork of ${selected.size} item(s)? Files that are there now will be overwritten.`)) return;
   bulk("/api/write", {replace: true}, r => `${r.queued} queued`);
 };
-$("#bIntros").onclick = () => bulk("/api/intros", {}, r => `${r.seasons} season(s) queued for intro detection`);
+$("#bIntros").onclick = () => bulk("/api/intros", {}, r => `${r.seasons} season(s) queued for intro and credits detection`);
 $("#scanBtn").onclick = async () => { await api("/api/scan", {method: "POST"}); toast("Rescanning…"); setTimeout(poll, 800); };
 
 // ------------------------------------------------------------ details
@@ -512,7 +512,7 @@ async function openItem(id, fresh = false) {
   h += `<h3>Files</h3><div class="row-flex">
           <button class="primary" id="dWrite">Write missing files</button>
           <button id="dReplace">Replace all files</button>
-          ${i.kind === "show" ? `<button id="dIntros">${i.intro_count ? "Detect intros again" : "Detect intros"}</button>` : ""}
+          ${i.kind === "show" ? `<button id="dIntros">${i.intro_count || i.credits_count ? "Detect intros & credits again" : "Detect intros & credits"}</button>` : ""}
           ${m ? `<button class="link" id="dUnmatch">Forget match</button>` : ""}</div>`;
   h += `<p class="sub" style="margin-top:8px">Missing: ${i.missing.length ? esc(i.missing.join(", ")) : "nothing"}</p>`;
   if (i.broken?.length) {
@@ -523,11 +523,13 @@ async function openItem(id, fresh = false) {
     h += `<div class="log">${i.log.map(l => `${new Date(l.t * 1000).toLocaleString()}\n  ${l.lines.map(esc).join("\n  ")}`).join("\n\n")}</div>`;
   }
   if (i.kind === "show") {
-    h += `<h3>Episodes · ${i.intro_count} of ${i.episodes.length} with an intro</h3>
-      <table class="eps"><thead><tr><th>Ep</th><th>File</th><th>NFO</th><th>Thumb</th><th>Intro</th></tr></thead><tbody>` +
+    const mark = (r, pending) => r?.start != null ? `${fmtT(r.start)}–${fmtT(r.end)} <span class="sub">${esc(r.source)}</span>`
+      : pending ? `<span class="sub">working…</span>` : r ? `<span class="sub">none found</span>` : "–";
+    h += `<h3>Episodes · ${i.intro_count} with an intro · ${i.credits_count} with credits · ${i.episodes.length} in all</h3>
+      <table class="eps"><thead><tr><th>Ep</th><th>File</th><th>NFO</th><th>Thumb</th><th>Intro</th><th>Credits</th></tr></thead><tbody>` +
       i.episodes.map(e => `<tr><td>S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}${e.episode_end ? "-" + String(e.episode_end).padStart(2, "0") : ""}</td>
         <td class="sub">${esc(e.path.split("/").pop())}</td><td>${e.has_nfo ? "✓" : "–"}</td><td>${e.has_thumb ? "✓" : "–"}</td>
-        <td>${e.intro?.start != null ? `${fmtT(e.intro.start)}–${fmtT(e.intro.end)} <span class="sub">${esc(e.intro.source)}</span>` : e.intro_pending ? `<span class="sub">working…</span>` : e.intro ? `<span class="sub">none found</span>` : "–"}</td></tr>`).join("") +
+        <td>${mark(e.intro, e.intro_pending)}</td><td>${mark(e.intro?.credits, e.intro_pending)}</td></tr>`).join("") +
       `</tbody></table>`;
   }
   $("#dBody").innerHTML = h;
@@ -703,7 +705,7 @@ async function poll() {
   const busy = s.scanning || s.queued || s.current || s.intro_pending;
   const st = $("#status");
   st.classList.toggle("busy", !!busy);
-  st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros · ${s.intro_pending} episodes` : "Idle";
+  st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes` : "Idle";
   $("#act").innerHTML = s.activity.map(a => `<div><time>${new Date(a.t * 1000).toLocaleTimeString()}</time>${esc(a.msg)}</div>`).join("") || `<span class="sub">Nothing yet.</span>`;
   const stamp = `${s.done}|${s.scanning}|${s.current}|${s.activity[0]?.t}`;
   if (stamp !== lastStamp) {

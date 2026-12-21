@@ -233,6 +233,13 @@ def test_nfo_markers():
     assert writer.set_nfo_markers(f, {"start": 5, "end": 40, "source": "chapters"})         # replaced, not added twice
     assert f.read_text().count("<curator>") == 1 and library.nfo_markers(f)["intro"]["start"] == 5.0
     assert writer.set_nfo_markers(f, None) and f.read_bytes().decode() == original           # removed cleanly
+    # Intro and credits together, then credits alone.
+    assert writer.set_nfo_markers(f, {"start": 5, "end": 40, "source": "chapters"}, {"start": 1268.44, "end": 1302, "source": "detected"})
+    mk = library.nfo_markers(f)
+    assert mk["intro"]["end"] == 40.0 and mk["credits"] == {"start": 1268.4, "end": 1302.0, "source": "detected"}
+    assert writer.set_nfo_markers(f, None, {"start": 1, "end": 2, "source": "detected"})
+    assert "intro" not in library.nfo_markers(f) and f.read_text().count("<curator>") == 1
+    assert writer.set_nfo_markers(f, None, None) and f.read_bytes().decode() == original
     # Multi-episode .nfo: the block goes in the first <episodedetails>.
     g = d / "multi.nfo"
     g.write_text("<episodedetails>\n  <episode>1</episode>\n</episodedetails>\n<episodedetails>\n  <episode>2</episode>\n</episodedetails>\n")
@@ -261,11 +268,82 @@ def test_marker_sync():
     show = main.index["items"]["show:shows-horror/Chucky"]
     assert show["episodes"][0]["nfo_intro"]["start"] == 10.0
     assert main.sync_markers(show) == 0
-    # Lost markers.json: the .nfo marker is adopted back.
+    # Credits found later: the .nfo gets both markers.
+    main.intros.results[e1["path"]]["credits"] = {"start": 1250.0, "end": 1290.5, "source": "detected"}
+    main.intros.results[e2["path"]]["credits"] = {"source": "none"}
+    assert main.sync_markers(show) == 1
+    assert library.nfo_markers(nfo1) == {"intro": {"start": 10.0, "end": 52.5, "source": "detected"},
+                                         "credits": {"start": 1250.0, "end": 1290.5, "source": "detected"}}
+    assert main.marker_of(e1["path"])["credits"]["start"] == 1250.0
+    assert main.markers_all()["markers"][e1["path"]]["credits"]["end"] == 1290.5
+    main.rescan_item(show["id"])
+    show = main.index["items"]["show:shows-horror/Chucky"]
+    assert main.sync_markers(show) == 0
+    # Lost markers.json: the .nfo markers are adopted back, credits too.
     main.intros.results.clear()
     main.sync_markers(show)
     assert main.intros.results[e1["path"]]["end"] == 52.5
+    assert main.intros.results[e1["path"]]["credits"]["start"] == 1250.0
     main.intros = None
+
+
+def test_credits_detection():
+    """The closing theme repeats at different points near the end of each episode."""
+    import numpy as np
+    from app import intros as im
+    rng = np.random.default_rng(7)
+    theme = rng.integers(0, 2**32, 485, dtype=np.uint32)            # 60 s of shared audio
+    where = {"e1": 2400, "e2": 2500, "e3": 2300}                       # point where it starts in each tail
+
+    def fake_fp(f, start=0.0):
+        r = np.random.default_rng(abs(hash((str(f), start))) % 2**32).integers(0, 2**32, 3392, dtype=np.uint32)
+        if start:   # the tail
+            k = where[Path(f).stem]
+            r[k:k + len(theme)] = theme
+        return r
+    saved = (im.fingerprint, im.duration, im.chapter_credits, im.chapter_intro, im.black_spans)
+    im.fingerprint, im.duration, im.black_spans = fake_fp, lambda f: 1500.0, lambda f, start: []
+    im.chapter_credits = im.chapter_intro = lambda f: None
+    try:
+        d = Path(tempfile.mkdtemp())
+        for n in where:
+            (d / f"{n}.mkv").write_bytes(b"")
+        finder = im.IntroFinder(d / "markers.json", lambda p: d / p)
+        finder._analyse_season(["e1.mkv", "e2.mkv", "e3.mkv"])
+        for n, k in where.items():
+            c = finder.results[f"{n}.mkv"]["credits"]
+            assert c["source"] == "detected" and abs(c["start"] - (1080 + k * im.POINT)) < 1, (n, c)
+            assert 55 < c["end"] - c["start"] < 65, c       # ends with the theme, not at the end of the file
+            assert finder.results[f"{n}.mkv"]["source"] == "none"   # no shared intro in this fake audio
+        # Already analysed: only a changed file is looked at again.
+        assert all(finder._done(f"{n}.mkv") for n in where)
+        # An old result without credits gets a credits-only pass; the intro result is kept.
+        finder.results["e1.mkv"] = {"start": 1.0, "end": 30.0, "source": "detected", "mtime": finder._mtime("e1.mkv")}
+        assert not finder._done("e1.mkv")
+        finder._analyse_season(["e1.mkv", "e2.mkv", "e3.mkv"])
+        assert finder.results["e1.mkv"]["start"] == 1.0 and finder.results["e1.mkv"]["credits"]["source"] == "detected"
+        # Chapters win.
+        im.chapter_credits = lambda f: (1400.0, 1460.0) if f.name == "e2.mkv" else None
+        finder.results.clear()
+        finder._analyse_season(["e1.mkv", "e2.mkv", "e3.mkv"])
+        assert finder.results["e2.mkv"]["credits"] == {"source": "chapters", "start": 1400.0, "end": 1460.0}
+        # Text on black: merged across short breaks, and it moves the start earlier when it runs into the theme.
+        im.chapter_credits = lambda f: None
+        assert im.black_credits([(1300, 1320), (1335, 1360), (1365, 1499)], 1500) == (1300, 1500)
+        assert im.black_credits([(1300, 1320)], 1500) is None              # too short
+        assert im.black_credits([(900, 1000)], 1500) is None               # not near the end
+        im.black_spans = lambda f, start: [(1340.0, 1380.0)] if f.name == "e1.mkv" else []
+        finder.results.clear()
+        finder._analyse_season(["e1.mkv", "e2.mkv", "e3.mkv"])
+        c = finder.results["e1.mkv"]["credits"]
+        assert c["start"] == 1340.0 and abs(c["end"] - (1080 + (2400 + 485) * im.POINT + 0.8)) < 1, c
+        # Black credits that start after the theme (theme over the last scene): the black frames decide.
+        im.black_spans = lambda f, start: [(1400.0, 1499.0)] if f.name == "e1.mkv" else []
+        finder.results.clear()
+        finder._analyse_season(["e1.mkv", "e2.mkv", "e3.mkv"])
+        assert finder.results["e1.mkv"]["credits"]["start"] == 1400.0
+    finally:
+        im.fingerprint, im.duration, im.chapter_credits, im.chapter_intro, im.black_spans = saved
 
 
 def test_auto_fill():
@@ -431,6 +509,7 @@ if __name__ == "__main__":
     test_nfo_markers()
     test_end_to_end()
     test_marker_sync()
+    test_credits_detection()
     test_auto_fill()
     test_episode_titles()
     test_music()

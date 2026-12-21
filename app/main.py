@@ -188,6 +188,8 @@ def view(it, full=False):
             v["episodes"] = [{**e, "intro": res.get(e["path"]), "intro_pending": bool(intros and intros.is_pending(e["path"]))}
                              for e in it["episodes"]]
             v["intro_count"] = sum(1 for e in it["episodes"] if (res.get(e["path"]) or {}).get("start") is not None)
+            v["credits_count"] = sum(1 for e in it["episodes"]
+                                     if ((res.get(e["path"]) or {}).get("credits") or {}).get("start") is not None)
     if it["kind"] == "artist":
         v["album_count"] = len(it["albums"])
         v["various"] = bool(it.get("various"))
@@ -370,12 +372,20 @@ def finish_write(it, out):
     rescan_item(item_id)
 
 
+def _marker(r):
+    return {"start": r["start"], "end": r["end"], "source": r.get("source")} if r and r.get("start") is not None else None
+
+
+def _agree(want, have) -> bool:
+    return _same(want, have) if want else not have
+
+
 def _same(a, b) -> bool:
     return bool(a) and bool(b) and abs(a["start"] - b["start"]) < 0.11 and abs(a["end"] - b["end"]) < 0.11
 
 
 def sync_markers(it) -> int:
-    """Make the show's episode .nfo files carry Curator's intro markers.
+    """Make the show's episode .nfo files carry Curator's intro and credits markers.
     Curator's own results (markers.json) win; a marker found only in an .nfo (say the
     data folder was lost) is adopted instead. Returns the number of .nfo files changed."""
     if not intros or it["kind"] != "show":
@@ -383,19 +393,24 @@ def sync_markers(it) -> int:
     changed = 0
     for e in it["episodes"]:
         rec = intros.results.get(e["path"])
-        have = e.get("nfo_intro")
+        have_i, have_c = e.get("nfo_intro"), e.get("nfo_credits")
         if rec is None:
-            if have:  # known only from the .nfo
-                intros.results[e["path"]] = {**have, "mtime": intros._mtime(e["path"])}
+            if have_i or have_c:  # known only from the .nfo
+                none = {"source": "none"}
+                intros.results[e["path"]] = {**(have_i or none), "mtime": intros._mtime(e["path"]),
+                                             **({"credits": have_c} if have_c else {})}
             continue
-        want = {"start": rec["start"], "end": rec["end"], "source": rec.get("source")} if rec.get("start") is not None else None
-        if not e.get("has_nfo") or (_same(want, have) if want else not have):
+        want_i = _marker(rec)
+        want_c = _marker(rec.get("credits"))
+        if have_c and "credits" not in rec:   # credits not looked for yet: keep what the .nfo has
+            want_c = have_c
+        if not e.get("has_nfo") or (_agree(want_i, have_i) and _agree(want_c, have_c)):
             continue
-        if writer.set_nfo_markers(TV_DIR / Path(e["path"]).with_suffix(".nfo"), want):
-            e["nfo_intro"] = want
+        if writer.set_nfo_markers(TV_DIR / Path(e["path"]).with_suffix(".nfo"), want_i, want_c):
+            e["nfo_intro"], e["nfo_credits"] = want_i, want_c
             changed += 1
     if changed:
-        note(f"{it['name']}: intro markers saved in {changed} .nfo file(s)", it["id"])
+        note(f"{it['name']}: markers saved in {changed} .nfo file(s)", it["id"])
     return changed
 
 
@@ -924,8 +939,7 @@ def post_settings(body: SettingsIn):
 # ------------------------------------------------------------------ markers API (for BackScore and others)
 def marker_of(path: str):
     r = (intros.results.get(path) if intros else None) or {}
-    intro = {"start": r["start"], "end": r["end"], "source": r.get("source")} if r.get("start") is not None else None
-    return {"path": path, "intro": intro, "recap": None, "credits": None,
+    return {"path": path, "intro": _marker(r), "recap": None, "credits": _marker(r.get("credits")),
             "analysed": bool(r), "pending": bool(intros and intros.is_pending(path))}
 
 
@@ -938,8 +952,13 @@ def markers(path: str):
 @app.get("/api/markers/all")
 def markers_all():
     res = intros.results if intros else {}
-    return {"markers": {p: {"start": r["start"], "end": r["end"], "source": r.get("source")}
-                        for p, r in list(res.items()) if r.get("start") is not None}}
+    # Each entry keeps the intro at its top level (the format this endpoint always had) and adds "credits".
+    out = {}
+    for p, r in list(res.items()):
+        i, c = _marker(r), _marker(r.get("credits"))
+        if i or c:
+            out[p] = {**(i or {"start": None, "end": None, "source": None}), "credits": c}
+    return {"markers": out}
 
 
 @app.get("/manifest.webmanifest")

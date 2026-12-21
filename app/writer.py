@@ -139,8 +139,8 @@ def write_xml(dest: Path, root, replace: bool, log_list: list) -> bool:
 _BLOCK_RE = re.compile(r"[ \t]*<curator>.*?</curator>[ \t]*\r?\n?", re.S)
 
 
-def set_nfo_markers(nfo: Path, intro: dict | None) -> bool:
-    """Put Curator's marker block in an existing episode .nfo, or take it out (intro=None).
+def set_nfo_markers(nfo: Path, intro: dict | None, credits: dict | None = None) -> bool:
+    """Put Curator's marker block in an existing episode .nfo, or take it out (no markers).
     Only that block changes; the rest of the file stays byte for byte. Returns True if written."""
     try:
         raw = nfo.read_bytes()
@@ -148,10 +148,12 @@ def set_nfo_markers(nfo: Path, intro: dict | None) -> bool:
     except (OSError, UnicodeDecodeError):
         return False
     new = _BLOCK_RE.sub("", text)
-    if intro:
+    if intro or credits:
         nl = "\r\n" if "\r\n" in text else "\n"
-        block = (f'  <curator>{nl}    <intro start="{intro["start"]:.1f}" end="{intro["end"]:.1f}" '
-                 f'source="{xml_escape(intro.get("source") or "", {chr(34): "&quot;"})}"/>{nl}  </curator>{nl}')
+        lines = "".join(f'    <{k} start="{m["start"]:.1f}" end="{m["end"]:.1f}" '
+                        f'source="{xml_escape(m.get("source") or "", {chr(34): "&quot;"})}"/>{nl}'
+                        for k, m in (("intro", intro), ("credits", credits)) if m)
+        block = f"  <curator>{nl}{lines}  </curator>{nl}"
         i = new.find("</episodedetails>")
         if i < 0:
             return False

@@ -103,6 +103,7 @@ def run_scan():
             index["items"] = items
             index["scanned_at"] = time.time()
         save_index()
+        sync_all_markers()
         m = sum(i["kind"] == "movie" for i in items.values())
         note(f"Library scan: {m} movies, {len(items) - m} shows ({time.time() - t0:.0f}s)")
     except Exception:
@@ -272,8 +273,58 @@ def do_write(item_id, replace):
               log=([{"t": time.time(), "lines": out or ["Nothing to write: every file already exists"]}] + (m.get("log") or []))[:10])
     note(f"{it['name']}: {len([x for x in out if x.startswith(('Wrote', 'Replaced'))])} files written", item_id)
     rescan_item(item_id)
+    if it["kind"] == "show" and sync_markers(get_item(item_id)):  # NFOs Curator just rewrote lost their markers
+        save_index()
     if it["kind"] == "show" and setting("auto_intros"):
         queue_intros(get_item(item_id))
+
+
+def _same(a, b) -> bool:
+    return bool(a) and bool(b) and abs(a["start"] - b["start"]) < 0.11 and abs(a["end"] - b["end"]) < 0.11
+
+
+def sync_markers(it) -> int:
+    """Make the show's episode .nfo files carry Curator's intro markers.
+    Curator's own results (markers.json) win; a marker found only in an .nfo (say the
+    data folder was lost) is adopted instead. Returns the number of .nfo files changed."""
+    if not intros or it["kind"] != "show":
+        return 0
+    changed = 0
+    for e in it["episodes"]:
+        rec = intros.results.get(e["path"])
+        have = e.get("nfo_intro")
+        if rec is None:
+            if have:  # known only from the .nfo
+                intros.results[e["path"]] = {**have, "mtime": intros._mtime(e["path"])}
+            continue
+        want = {"start": rec["start"], "end": rec["end"], "source": rec.get("source")} if rec.get("start") is not None else None
+        if not e.get("has_nfo") or (_same(want, have) if want else not have):
+            continue
+        if writer.set_nfo_markers(TV_DIR / Path(e["path"]).with_suffix(".nfo"), want):
+            e["nfo_intro"] = want
+            changed += 1
+    if changed:
+        note(f"{it['name']}: intro markers saved in {changed} .nfo file(s)", it["id"])
+    return changed
+
+
+def sync_all_markers():
+    with lock:
+        shows = [it for it in index["items"].values() if it["kind"] == "show"]
+    n = sum(sync_markers(it) for it in shows)
+    if n:
+        save_index()
+        intros._save()
+
+
+def after_intro_season(paths):
+    """IntroFinder finished a season: write its markers into the episodes' .nfo files."""
+    with lock:
+        show = next((it for it in index["items"].values() if it["kind"] == "show"
+                     and paths and paths[0].startswith(it["file"] + "/")), None)
+    if show:
+        if sync_markers(show):
+            save_index()
 
 
 def queue_intros(it, force=False):
@@ -309,7 +360,7 @@ async def lifespan(_app):
         store["settings"]["marker_api_key"] = secrets.token_urlsafe(24)
         save_store()
     auth.init()
-    intros = IntroFinder(DATA_DIR / "markers.json", lambda p: TV_DIR / p)
+    intros = IntroFinder(DATA_DIR / "markers.json", lambda p: TV_DIR / p, on_done=after_intro_season)
     try:
         saved = json.loads(INDEX_FILE.read_text())
         index["items"], index["scanned_at"] = saved["items"], saved["scanned_at"]

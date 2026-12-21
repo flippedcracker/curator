@@ -40,6 +40,24 @@ comes textless first.
 Not in this version: recap and credits markers, renaming files, editing
 metadata by hand, and sending markers to Jellyfin.
 
+## Markers in the .nfo files
+
+Every intro Curator finds is also written into the episode's `.nfo`, inside
+the (first) `<episodedetails>`. Only this block is added or changed; the rest
+of the file stays as it was:
+
+```xml
+<curator>
+  <intro start="0.0" end="31.3" source="detected"/>
+</curator>
+```
+
+Other apps (BackScore) read the marker straight from the `.nfo`, without
+talking to Curator, and Kodi and Jellyfin ignore the block. If another tool
+rewrites an `.nfo` and drops the block, Curator's next library scan puts it
+back. If Curator's own data is lost, markers found in `.nfo` files are taken
+back in. Recap and credits markers will go in the same block.
+
 ## Marker API
 
 BackScore and other apps can read markers with the key shown in Settings,

@@ -16,6 +16,8 @@ temporary file first and is then renamed, so a half-written file never appears.
 
 import logging
 import os
+import re
+from xml.sax.saxutils import escape as xml_escape
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -130,6 +132,33 @@ def write_xml(dest: Path, root, replace: bool, log_list: list) -> bool:
             f"<!--created on {stamp} by Curator-->\n" + "\n".join(parts) + "\n")
     _atomic_write(dest, text.encode("utf-8"))
     log_list.append(f"Wrote {dest.name}")
+    return True
+
+
+_BLOCK_RE = re.compile(r"[ \t]*<curator>.*?</curator>[ \t]*\r?\n?", re.S)
+
+
+def set_nfo_markers(nfo: Path, intro: dict | None) -> bool:
+    """Put Curator's marker block in an existing episode .nfo, or take it out (intro=None).
+    Only that block changes; the rest of the file stays byte for byte. Returns True if written."""
+    try:
+        raw = nfo.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    new = _BLOCK_RE.sub("", text)
+    if intro:
+        nl = "\r\n" if "\r\n" in text else "\n"
+        block = (f'  <curator>{nl}    <intro start="{intro["start"]:.1f}" end="{intro["end"]:.1f}" '
+                 f'source="{xml_escape(intro.get("source") or "", {chr(34): "&quot;"})}"/>{nl}  </curator>{nl}')
+        i = new.find("</episodedetails>")
+        if i < 0:
+            return False
+        line = new.rfind("\n", 0, i) + 1
+        new = new[:line] + block + new[line:] if not new[line:i].strip() else new[:i] + nl + block + new[i:]
+    if new == text:
+        return False
+    _atomic_write(nfo, new.encode("utf-8"))
     return True
 
 

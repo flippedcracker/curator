@@ -216,8 +216,62 @@ def test_multi_episode_nfos():
     assert library.episode_nfo_problem(d / "bad.nfo", titles, 1, 1) == "isn't readable XML"
 
 
+def test_nfo_markers():
+    d = tmp / "markers"
+    d.mkdir(exist_ok=True)
+    f = d / "ep.nfo"
+    original = ('<?xml version="1.0" encoding="UTF-8"?>\r\n<episodedetails>\r\n  <title>Pilot</title>\r\n'
+                '  <season>1</season>\r\n  <episode>1</episode>\r\n</episodedetails>\r\nhttps://x\r\n')
+    f.write_bytes(original.encode())
+    assert writer.set_nfo_markers(f, {"start": 0.04, "end": 31.26, "source": "detected"})
+    text = f.read_bytes().decode()
+    assert '  <curator>\r\n    <intro start="0.0" end="31.3" source="detected"/>\r\n  </curator>\r\n</episodedetails>' in text
+    assert text.replace('  <curator>\r\n    <intro start="0.0" end="31.3" source="detected"/>\r\n  </curator>\r\n', "") == original
+    assert library.nfo_markers(f)["intro"] == {"start": 0.0, "end": 31.3, "source": "detected"}
+    assert library.episode_nfo_problem(f, set(), 1, 1) is None      # still a valid episode .nfo
+    assert not writer.set_nfo_markers(f, {"start": 0.0, "end": 31.3, "source": "detected"})  # no change, no write
+    assert writer.set_nfo_markers(f, {"start": 5, "end": 40, "source": "chapters"})         # replaced, not added twice
+    assert f.read_text().count("<curator>") == 1 and library.nfo_markers(f)["intro"]["start"] == 5.0
+    assert writer.set_nfo_markers(f, None) and f.read_bytes().decode() == original           # removed cleanly
+    # Multi-episode .nfo: the block goes in the first <episodedetails>.
+    g = d / "multi.nfo"
+    g.write_text("<episodedetails>\n  <episode>1</episode>\n</episodedetails>\n<episodedetails>\n  <episode>2</episode>\n</episodedetails>\n")
+    writer.set_nfo_markers(g, {"start": 1, "end": 2, "source": "detected"})
+    first, second = g.read_text().split("</episodedetails>")[:2]
+    assert "<curator>" in first and "<curator>" not in second
+
+
+def test_marker_sync():
+    """Scan -> markers.json results go into the .nfo; a marker only in an .nfo is adopted."""
+    class FakeIntros:
+        def __init__(self): self.results, self.pending = {}, set()
+        def _mtime(self, p): return 1
+        def _save(self): pass
+        def is_pending(self, p): return False
+    main.intros = FakeIntros()
+    show = main.index["items"]["show:shows-horror/Chucky"]
+    e1, e2 = show["episodes"][0], show["episodes"][1]
+    main.intros.results[e1["path"]] = {"start": 10.0, "end": 52.5, "source": "detected", "mtime": 1}
+    main.intros.results[e2["path"]] = {"source": "none", "mtime": 1}
+    assert main.sync_markers(show) == 1
+    nfo1 = tmp / "tv" / Path(e1["path"]).with_suffix(".nfo")
+    assert library.nfo_markers(nfo1)["intro"]["end"] == 52.5
+    assert main.sync_markers(show) == 0          # already in sync: nothing rewritten
+    main.rescan_item(show["id"])
+    show = main.index["items"]["show:shows-horror/Chucky"]
+    assert show["episodes"][0]["nfo_intro"]["start"] == 10.0
+    assert main.sync_markers(show) == 0
+    # Lost markers.json: the .nfo marker is adopted back.
+    main.intros.results.clear()
+    main.sync_markers(show)
+    assert main.intros.results[e1["path"]]["end"] == 52.5
+    main.intros = None
+
+
 if __name__ == "__main__":
     test_parsing()
     test_multi_episode_nfos()
+    test_nfo_markers()
     test_end_to_end()
+    test_marker_sync()
     print("ok", tmp)

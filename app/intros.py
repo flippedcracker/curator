@@ -33,8 +33,9 @@ NICE = ["nice", "-n", "10"] if shutil.which("nice") else []
 
 
 class IntroFinder:
-    def __init__(self, cache_file: Path, resolve):
-        """resolve(path) -> real Path of an episode."""
+    def __init__(self, cache_file: Path, resolve, on_done=None):
+        """resolve(path) -> real Path of an episode. on_done(paths) runs after each season."""
+        self.on_done = on_done
         self.cache_file = cache_file
         self.resolve = resolve
         self.results = {}        # episode path -> {"start", "end", "source", "mtime"} or {"source": "none", ...}
@@ -87,6 +88,11 @@ class IntroFinder:
                 with self.lock:
                     self.pending.difference_update(paths)
                 self._save()
+                if self.on_done:
+                    try:
+                        self.on_done(paths)
+                    except Exception:
+                        log.exception("After intro detection")
 
     def _store(self, path, start=None, end=None, source="none"):
         rec = {"source": source, "mtime": self._mtime(path)}

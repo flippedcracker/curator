@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/flippedcracker/curator/issues</Support>
   <Project>https://github.com/flippedcracker/curator</Project>
-  <Overview>Curator is a web-based media manager. It matches your movies and TV shows against TMDB and writes Kodi-style .nfo files, posters, fanart, clear logos, season posters and episode thumbnails next to them. It also finds TV intros and serves those markers to other apps.</Overview>
+  <Overview>Curator is a web-based media manager. It matches your movies and TV shows against TMDB and writes Kodi-style .nfo files, posters, fanart, clear logos, season posters and episode thumbnails next to them. It also finds TV intros and serves those markers to other apps, and adds album covers and artist photos, backgrounds and logos to a music library.</Overview>
   <Category>MediaServer:Video Tools:</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/flippedcracker/curator/main/unraid/curator.xml</TemplateURL>
@@ -22,6 +22,7 @@
   <Config Name="Web UI port" Target="8080" Default="8098" Mode="tcp" Description="Port for the Curator web page." Type="Port" Display="always" Required="true" Mask="false">8098</Config>
   <Config Name="Movies" Target="/movies" Default="/mnt/user/Movies" Mode="rw" Description="Your movie share. Read-write: Curator writes .nfo files and artwork into it." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Movies</Config>
   <Config Name="TV" Target="/tv" Default="/mnt/user/TV" Mode="rw" Description="Your TV share. Read-write. Mount it at the same host path as BackScore's TV folder, so the two apps' episode paths match." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/television</Config>
+  <Config Name="Music" Target="/music" Default="/mnt/user/Music/Library" Mode="rw" Description="Your music library: one folder per artist, one per album inside it (as Lidarr makes them). Read-write: Curator saves album covers and artist images into it." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/Music/Library</Config>
   <Config Name="Cache" Target="/cache" Default="/mnt/user/appdata/curator/cache" Mode="rw" Description="Library index, TMDB responses and thumbnails. Safe to delete." Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/curator/cache</Config>
   <Config Name="Data" Target="/data" Default="/mnt/user/appdata/curator/data" Mode="rw" Description="Settings, matches and intro markers. Back this up." Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/curator/data</Config>
 

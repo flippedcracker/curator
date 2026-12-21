@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 tmp = Path(tempfile.mkdtemp(prefix="curator-test-"))
-os.environ.update(MOVIES_DIR=str(tmp / "movies"), TV_DIR=str(tmp / "tv"),
+os.environ.update(MOVIES_DIR=str(tmp / "movies"), TV_DIR=str(tmp / "tv"), MUSIC_DIR=str(tmp / "music"),
                   DATA_DIR=str(tmp / "data"), CACHE_DIR=str(tmp / "cache"), TMDB_API_KEY="test")
 
 from app import main, writer, library  # noqa: E402
@@ -327,6 +327,104 @@ def test_episode_titles():
     assert any("matched by title" in line for line in out)
 
 
+MB_ACDC, MB_META = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+RG_BIB, RG_MOP = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+music_calls = []
+
+
+def fake_music_json(url, headers=None, cache=True, secret=""):
+    music_calls.append(url)
+    if "/api/v1/artist" in url:
+        return [{"id": 1, "artistName": "AC/DC", "foreignArtistId": MB_ACDC, "path": "/Library/AC_DC"}]
+    if "/api/v1/trackfile" in url:
+        return [{"path": "/Library/AC_DC/Back in Black (1980)/01 - Hells Bells.mp3", "albumId": 10}]
+    if "/api/v1/album" in url:
+        return [{"id": 10, "foreignAlbumId": RG_BIB}]
+    if "ws/2/artist?" in url and "Metallica" in url:
+        return {"artists": [{"id": MB_META, "name": "Metallica", "score": 100},
+                            {"id": "x", "name": "Metallica Tribute Band", "score": 60}]}
+    if "ws/2/artist?" in url:   # "Unknown Band": two bands with that exact name
+        return {"artists": [{"id": "u1", "name": "Unknown Band", "score": 100, "country": "US"},
+                            {"id": "u2", "name": "Unknown Band", "score": 100, "country": "GB"}]}
+    if "ws/2/release-group?" in url:
+        return {"release-groups": [{"id": RG_MOP, "title": "Master of Puppets", "first-release-date": "1986-03-03",
+                                    "primary-type": "Album", "score": 100}]}
+    if "coverartarchive.org/release-group/" + RG_BIB in url:
+        return {"images": [{"front": True, "image": "https://caa/bib.jpg", "thumbnails": {"1200": "https://caa/bib-1200.jpg"}}]}
+    if "coverartarchive.org" in url:
+        return None
+    if "fanart.tv/v3/music/" + MB_ACDC in url:
+        return {"artistthumb": [{"url": "https://fa/fanart/thumb_low.jpg", "likes": "1"},
+                                {"url": "https://fa/fanart/thumb_top.jpg", "likes": "9"}],
+                "artistbackground": [{"url": "https://fa/fanart/bg.jpg", "likes": "2"}],
+                "musiclogo": [{"url": "https://fa/fanart/old_logo.png", "likes": "5"}],
+                "hdmusiclogo": [{"url": "https://fa/fanart/hd_logo.png", "likes": "0"}]}
+    if "fanart.tv/v3/music/" + MB_META in url:
+        return {"albums": {RG_MOP: {"albumcover": [{"url": "https://fa/fanart/mop.jpg", "likes": "3"}]}}}
+    return None
+
+
+def test_music():
+    for f in ["AC_DC/Back in Black (1980)/01 - Hells Bells.mp3", "AC_DC/Highway to Hell (1979)/01 - Highway to Hell.mp3",
+              "Metallica/Master of Puppets (1986)/CD1/01 - Battery.flac", "Unknown Band/Demo/01.mp3", "Empty/notes.txt"]:
+        p = tmp / "music" / f
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+    (tmp / "music/AC_DC/Highway to Hell (1979)/albumart.jpg").write_bytes(JPEG)
+    for h in (main.sources.mb, main.sources.web, main.sources.lidarr_http):
+        h.get_json = fake_music_json
+    writer.urllib.request.urlopen = fake_urlopen
+    main.store["settings"].update(fanart_key="fk", lidarr_url="http://lidarr:8686", lidarr_key="lk")
+    main.run_scan()
+    items = main.index["items"]
+    assert "artist:Empty" not in items
+    acdc = items["artist:AC_DC"]
+    assert [a["has_cover"] for a in acdc["albums"]] == [False, True]       # Back in Black: none; Highway: albumart.jpg
+    assert main.missing(acdc) == ["artist photo", "fanart", "logo", "album covers"]
+    assert items["artist:Metallica"]["albums"][0]["tracks"] == 1        # tracks in CD1/ count
+
+    downloads.clear()
+    music_calls.clear()
+    main.do_write("artist:AC_DC", replace=False)
+    m = main.store["matches"]["artist:AC_DC"]
+    assert m["mbid"] == MB_ACDC and m["source"] == "Lidarr", m
+    d = tmp / "music/AC_DC"
+    got = [u for u, _ in downloads]
+    assert "https://fa/fanart/thumb_top.jpg" in got and "https://fa/fanart/hd_logo.png" in got   # most liked; HD logo first
+    assert (d / "folder.jpg").exists() and (d / "fanart.jpg").exists() and (d / "logo.png").exists()
+    assert (d / "Back in Black (1980)/cover.jpg").exists() and "https://caa/bib-1200.jpg" in got
+    assert not (d / "Highway to Hell (1979)/cover.jpg").exists()             # albumart.jpg already counts
+    assert not any("musicbrainz.org" in u for u in music_calls)             # Lidarr knew everything
+    assert main.missing(main.index["items"]["artist:AC_DC"]) == []
+
+    # No Lidarr record: MusicBrainz search, and a cover from fanart.tv when the archive has none.
+    main.do_write("artist:Metallica", replace=False)
+    m = main.store["matches"]["artist:Metallica"]
+    assert m["mbid"] == MB_META and m["source"] == "MusicBrainz"
+    assert (tmp / "music/Metallica/Master of Puppets (1986)/cover.jpg").exists()
+    assert m["albums"]["Metallica/Master of Puppets (1986)"] == RG_MOP
+
+    # Two artists with the exact name: a person picks.
+    main.do_write("artist:Unknown Band", replace=False)
+    m = main.store["matches"]["artist:Unknown Band"]
+    assert m["state"] == "review" and not m.get("mbid") and len(m["candidates"]) == 2
+    assert not list((tmp / "music/Unknown Band").glob("*.jpg"))
+
+    # Replacing by hand only accepts an image the picker offered.
+    opts = main.images("artist:AC_DC", "poster")["images"]
+    assert opts[0]["path"] == "https://fa/fanart/thumb_top.jpg" and opts[0]["source"] == "fanart.tv"
+    try:
+        main.set_image(main.SetImage(id="artist:AC_DC", kind="poster", path="https://evil.example/x.jpg"))
+        raise AssertionError("accepted an image nobody offered")
+    except main.HTTPException as e:
+        assert e.status_code == 400
+    n = len(downloads)
+    v = main.set_image(main.SetImage(id="artist:AC_DC", kind="album0", path="https://caa/bib-1200.jpg"))
+    assert v["albums"][0]["has_cover"] and len(downloads) == n + 1
+    assert sorted(f.name for f in (d / "Back in Black (1980)").iterdir()) == ["01 - Hells Bells.mp3", "cover.jpg"]
+    main.store["settings"].update(fanart_key="", lidarr_url="", lidarr_key="")
+
+
 if __name__ == "__main__":
     test_parsing()
     test_multi_episode_nfos()
@@ -335,4 +433,5 @@ if __name__ == "__main__":
     test_marker_sync()
     test_auto_fill()
     test_episode_titles()
+    test_music()
     print("ok", tmp)

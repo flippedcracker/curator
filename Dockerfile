@@ -12,6 +12,7 @@ COPY app/ ./app/
 RUN mkdir -p /cache /data
 ENV MOVIES_DIR=/movies \
     TV_DIR=/tv \
+    MUSIC_DIR=/music \
     CACHE_DIR=/cache \
     DATA_DIR=/data \
     PYTHONUNBUFFERED=1

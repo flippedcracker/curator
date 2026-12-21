@@ -1,7 +1,9 @@
 """Curator: a web-based media manager. Matches movies and TV shows against TMDB,
-writes Kodi-style .nfo files and artwork next to them, and finds TV intros."""
+writes Kodi-style .nfo files and artwork next to them, and finds TV intros.
+Music: artist images and album covers (MusicBrainz, Cover Art Archive, fanart.tv)."""
 
 import hashlib
+import re
 import json
 import logging
 import os
@@ -18,7 +20,8 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-from . import auth, library, writer
+from . import auth, library, music, writer
+from .music import MusicError
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
 from .tmdb import image_url as tmdb_image
@@ -27,6 +30,7 @@ log = logging.getLogger("uvicorn.error")
 
 MOVIES_DIR = Path(os.environ.get("MOVIES_DIR", "/movies")).resolve()
 TV_DIR = Path(os.environ.get("TV_DIR", "/tv")).resolve()
+MUSIC_DIR = Path(os.environ.get("MUSIC_DIR", "/music")).resolve()
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/cache"))
 STATIC = Path(__file__).parent / "static"
@@ -41,6 +45,9 @@ DEFAULT_SETTINGS = {
     "auto_intros": True,   # look for intros after writing a show's files
     "rescan_hours": 6,     # full library scan every N hours (0 = only at startup and by hand)
     "auto_write": False,   # after each scan, write missing files for titles matched with confidence
+    "fanart_key": "",      # fanart.tv personal API key: artist photos, backgrounds, logos
+    "lidarr_url": "",      # e.g. http://192.168.1.10:8686: Lidarr's MusicBrainz ids for each folder
+    "lidarr_key": "",
 }
 
 lock = threading.RLock()
@@ -59,6 +66,9 @@ def setting(k):
 
 
 tmdb = TMDB(lambda: setting("tmdb_key"), lambda: setting("language") or "en-US", CACHE_DIR / "tmdb")
+# MusicBrainz asks every client to name itself; MUSICBRAINZ_CONTACT can add a way to reach you.
+_contact = os.environ.get("MUSICBRAINZ_CONTACT", "").strip()
+sources = music.MusicSources(CACHE_DIR, setting, f"Curator/1.0 ( {_contact or 'self-hosted media manager'} )")
 intros = None
 
 
@@ -101,6 +111,9 @@ def run_scan():
         if TV_DIR.is_dir():
             for it in library.scan_tv(TV_DIR):
                 items[it["id"]] = it
+        if MUSIC_DIR.is_dir():
+            for it in music.scan_music(MUSIC_DIR):
+                items[it["id"]] = it
         with lock:
             index["items"] = items
             index["scanned_at"] = time.time()
@@ -108,8 +121,8 @@ def run_scan():
         sync_all_markers()
         if setting("auto_write"):
             auto_fill()
-        m = sum(i["kind"] == "movie" for i in items.values())
-        note(f"Library scan: {m} movies, {len(items) - m} shows ({time.time() - t0:.0f}s)")
+        n = {k: sum(i["kind"] == k for i in items.values()) for k in ("movie", "show", "artist")}
+        note(f"Library scan: {n['movie']} movies, {n['show']} shows, {n['artist']} artists ({time.time() - t0:.0f}s)")
     except Exception:
         log.exception("Library scan failed")
         note("Library scan failed; see the container log")
@@ -124,6 +137,9 @@ def rescan_item(item_id: str):
         return
     if it["kind"] == "show":
         new = library.make_show(TV_DIR / it["file"], TV_DIR)
+    elif it["kind"] == "artist":
+        d = MUSIC_DIR / it["file"]
+        new = music.make_artist(d, MUSIC_DIR) if d.is_dir() else None
     else:
         f = MOVIES_DIR / it["file"]
         new = next((x for x in library.scan_movies_in(f.parent, MOVIES_DIR) if x["id"] == item_id), None)
@@ -139,6 +155,8 @@ def match_of(item_id):
 
 
 def missing(it) -> list:
+    if it["kind"] == "artist":
+        return music.missing(it)
     h = it["has"]
     out = [k for k in ("nfo", "poster", "fanart", "logo") if not h.get(k)]
     if it["kind"] == "show":
@@ -156,7 +174,9 @@ def view(it, full=False):
     v = {k: it[k] for k in ("id", "kind", "category", "name", "file", "guess_title", "guess_year", "ids", "has")}
     v["broken_count"] = len(it.get("broken", []))
     v["missing"] = missing(it)
-    v["match"] = {k: m.get(k) for k in ("tmdb_id", "title", "year", "state", "error", "written_at")} if m else None
+    v["match"] = {k: m.get(k) for k in ("tmdb_id", "mbid", "title", "year", "state", "error", "written_at")} if m else None
+    if v["match"]:
+        v["match"]["ref"] = m.get("tmdb_id") or m.get("mbid")   # whatever this item is matched by
     v["queued"] = job_state["queued"].get(it["id"])
     if job_state["current"] and job_state["current"][1] == it["id"]:
         v["queued"] = "working"
@@ -168,8 +188,18 @@ def view(it, full=False):
             v["episodes"] = [{**e, "intro": res.get(e["path"]), "intro_pending": bool(intros and intros.is_pending(e["path"]))}
                              for e in it["episodes"]]
             v["intro_count"] = sum(1 for e in it["episodes"] if (res.get(e["path"]) or {}).get("start") is not None)
+    if it["kind"] == "artist":
+        v["album_count"] = len(it["albums"])
+        v["various"] = bool(it.get("various"))
+        # List thumbnail: the artist photo, or else the first album cover
+        v["thumb"] = "poster" if it["has"]["poster"] else next(
+            (f"album{n}" for n, a in enumerate(it["albums"]) if a["has_cover"]), None)
+        if full:
+            v["albums"] = it["albums"]
+            v["loose_tracks"] = it["loose_tracks"]
     if full:
-        kinds = ["poster", "fanart", "logo"] + [f"season{n}" for n in it.get("seasons", [])]
+        kinds = (["poster", "fanart", "logo"] + [f"season{n}" for n in it.get("seasons", [])]
+                 + [f"album{n}" for n in range(len(it.get("albums", [])))])
         v["art_files"] = {k: f.name for k in kinds if (f := art_file(it, k))}
         v["broken"] = it.get("broken", [])
         v["candidates"] = m.get("candidates") or []
@@ -178,6 +208,8 @@ def view(it, full=False):
 
 
 def art_file(it, kind):
+    if it["kind"] == "artist":
+        return music.art_path(MUSIC_DIR, it, kind)
     if it["kind"] == "show":
         return library.show_art_path(TV_DIR, it, kind)
     return library.movie_art_path(MOVIES_DIR, it, kind) if not kind.startswith("season") else None
@@ -214,7 +246,7 @@ def worker():
                 do_write(item_id, opts.get("replace", False))
                 if opts.get("auto"):  # remember what was still missing, so the next scan doesn't retry it
                     set_match(item_id, auto_missing=sorted(missing(get_item(item_id))))
-        except TMDBError as e:
+        except (TMDBError, MusicError) as e:
             set_match(item_id, error=str(e))
             note(f"{item_id.split(':', 1)[1]}: {e}", item_id)
         except Exception as e:
@@ -239,6 +271,8 @@ def ensure_match(item_id, force=False):
     """Make sure the item has a TMDB id. Returns it, or None if a person has to pick."""
     it = get_item(item_id)
     m = match_of(item_id)
+    if it["kind"] == "artist":
+        return ensure_artist(it, m, force)
     if m.get("tmdb_id") and not force:
         return m["tmdb_id"]
     kind = "movie" if it["kind"] == "movie" else "tv"
@@ -256,8 +290,53 @@ def ensure_match(item_id, force=False):
     return None
 
 
+def ensure_artist(it, m, force=False):
+    """The artist's MusicBrainz id: Lidarr's for this folder, or a confident MusicBrainz search."""
+    if m.get("mbid") and not force:
+        return m["mbid"]
+    if it.get("various"):
+        set_match(it["id"], mbid=music.VARIOUS_ARTISTS, title="Various Artists", year=None, state="matched",
+                  source="folder name", candidates=[], error=None)
+        return music.VARIOUS_ARTISTS
+    la = sources.lidarr_artist(it["name"])
+    if la and la.get("foreignArtistId"):
+        set_match(it["id"], mbid=la["foreignArtistId"], title=la.get("artistName"), year=None, state="matched",
+                  source="Lidarr", candidates=[], error=None)
+        return la["foreignArtistId"]
+    mbid, name, cands, sure = sources.match_artist(it["name"])
+    if sure:
+        set_match(it["id"], mbid=mbid, title=name, year=None, state="matched", source="MusicBrainz",
+                  candidates=cands, error=None)
+        return mbid
+    set_match(it["id"], mbid=None, state="review", candidates=cands,
+              error=None if cands else "Nothing found on MusicBrainz: search for it by hand.")
+    note(f"{it['name']}: needs a person to pick the right artist", it["id"])
+    return None
+
+
+def write_artist(it, replace):
+    mbid = ensure_artist(it, match_of(it["id"]))
+    if not mbid:
+        return None
+    out = []
+    m = match_of(it["id"])
+    la = sources.lidarr_artist(it["name"]) if m.get("source") == "Lidarr" else None
+    need = [a for a in it["albums"] if replace or not a["has_cover"]]
+    rg = music.album_rgids(sources, {**it, "albums": need}, mbid,
+                           {k: v for k, v in (m.get("albums") or {}).items() if v}, la, out)
+    set_match(it["id"], albums={**(m.get("albums") or {}), **rg})
+    music.write_artist(sources, MUSIC_DIR, it, mbid, rg, replace, writer.put_image, out)
+    return out
+
+
 def do_write(item_id, replace):
     it = get_item(item_id)
+    if it["kind"] == "artist":
+        out = write_artist(it, replace)
+        if out is None:
+            return
+        finish_write(it, out)
+        return
     tid = ensure_match(item_id)
     if not tid:
         return
@@ -274,15 +353,21 @@ def do_write(item_id, replace):
             except TMDBError as e:
                 note(f"{it['name']} season {n}: {e}", item_id)
         out = writer.write_show(TV_DIR / it["file"], TV_DIR, d, seasons, it["episodes"], lang, replace)
-    m = match_of(item_id)
-    set_match(item_id, written_at=time.time(), error=None,
-              log=([{"t": time.time(), "lines": out or ["Nothing to write: every file already exists"]}] + (m.get("log") or []))[:10])
-    note(f"{it['name']}: {len([x for x in out if x.startswith(('Wrote', 'Replaced'))])} files written", item_id)
-    rescan_item(item_id)
+    finish_write(it, out)
     if it["kind"] == "show" and sync_markers(get_item(item_id)):  # NFOs Curator just rewrote lost their markers
         save_index()
     if it["kind"] == "show" and setting("auto_intros"):
         queue_intros(get_item(item_id))
+
+
+def finish_write(it, out):
+    item_id = it["id"]
+    m = match_of(item_id)
+    set_match(item_id, written_at=time.time(), error=None,
+              log=([{"t": time.time(), "lines": out or ["Nothing to write: every file already exists"]}] + (m.get("log") or []))[:10])
+    written = len([x for x in out if x.split(": ")[-1].startswith(("Wrote", "Replaced"))])
+    note(f"{it['name']}: {written} files written", item_id)
+    rescan_item(item_id)
 
 
 def _same(a, b) -> bool:
@@ -454,7 +539,8 @@ def get_library():
         items = [view(it) for it in index["items"].values()]
     items.sort(key=lambda x: (x["kind"], x["category"].lower(), x["name"].lower()))
     return {"items": items, "scanned_at": index["scanned_at"], "scanning": index["scanning"],
-            "has_key": bool(setting("tmdb_key")), "roots": {"movies": MOVIES_DIR.is_dir(), "tv": TV_DIR.is_dir()}}
+            "has_key": bool(setting("tmdb_key")), "has_fanart_key": bool(setting("fanart_key")),
+            "roots": {"movies": MOVIES_DIR.is_dir(), "tv": TV_DIR.is_dir(), "music": MUSIC_DIR.is_dir()}}
 
 
 @app.get("/api/find")
@@ -473,7 +559,7 @@ def find(q: str, kind: str = "", limit: int = 500):
         m = match_of(it["id"])
         base = f"{it['file']} {m.get('title') or ''} {' '.join(str(v) for v in it['ids'].values())} {m.get('tmdb_id') or ''}".lower()
         paths = [it["file"]] if all(w in base for w in words) else []
-        for e in it.get("episodes", []):
+        for e in it.get("episodes", []) + it.get("albums", []):
             if all(w in e["path"].lower() for w in words):
                 paths.append(e["path"])
         if paths:
@@ -521,12 +607,29 @@ def write_many(body: Ids):
 
 class Pick(BaseModel):
     id: str
-    tmdb_id: int
+    tmdb_id: int | None = None
+    ref: str | None = None      # a MusicBrainz artist id, for music
 
 
 @app.post("/api/pick")
 def pick(body: Pick):
     it = get_item(body.id)
+    if it["kind"] == "artist":
+        ref = (body.ref or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ref):
+            raise HTTPException(400, "Not a MusicBrainz id")
+        try:
+            a = sources.artist(ref)
+        except MusicError as e:
+            raise HTTPException(400, str(e))
+        if not a:
+            raise HTTPException(400, "Not found on MusicBrainz")
+        set_match(body.id, mbid=ref, title=a.get("name"), year=None, state="picked", source="picked",
+                  albums={}, error=None)
+        save_store()
+        return view(it, full=True)
+    if body.tmdb_id is None:
+        raise HTTPException(400, "No TMDB id")
     kind = "movie" if it["kind"] == "movie" else "tv"
     try:
         d = tmdb.details(kind, body.tmdb_id)
@@ -550,6 +653,11 @@ def unmatch(body: Ids):
 
 @app.get("/api/search")
 def search(kind: str, q: str, year: int | None = None):
+    if kind == "artist":
+        try:
+            return {"results": sources.search_artists(q)}
+        except MusicError as e:
+            raise HTTPException(400, str(e))
     try:
         res = tmdb.search("movie" if kind == "movie" else "tv", q, year)
     except TMDBError as e:
@@ -581,7 +689,7 @@ def detect_intros(body: Ids):
 @app.get("/api/art")
 def art(id: str, kind: str = "poster", w: int = 300):
     it = get_item(id)
-    if kind not in ("poster", "fanart", "logo") and not (kind.startswith("season") and kind[6:].isdigit()):
+    if not valid_kind(it, kind):
         raise HTTPException(400, "Unknown artwork")
     src = art_file(it, kind)
     if not src:
@@ -614,7 +722,31 @@ def art(id: str, kind: str = "poster", w: int = 300):
 def valid_kind(it, kind):
     if kind in ("poster", "fanart", "logo"):
         return True
+    if it["kind"] == "artist":
+        return kind.startswith("album") and kind[5:].isdigit() and int(kind[5:]) < len(it["albums"])
     return it["kind"] == "show" and kind.startswith("season") and kind[6:].isdigit()
+
+
+def music_options(it, kind) -> list:
+    """Every image that could fill an artist's artwork slot: fanart.tv, and the Cover Art Archive for covers."""
+    mbid = ensure_artist(it, match_of(it["id"]))
+    save_store()
+    if not mbid:
+        raise HTTPException(400, "Pick the right artist first.")
+    fa = sources.fanart(mbid)
+    if not kind.startswith("album"):
+        if not setting("fanart_key"):
+            raise HTTPException(400, "Artist images come from fanart.tv: add its API key in Settings.")
+        return sources.fanart_list(fa, kind)
+    a = it["albums"][int(kind[5:])]
+    m = match_of(it["id"])
+    known = {k: v for k, v in (m.get("albums") or {}).items() if v}
+    la = sources.lidarr_artist(it["name"]) if m.get("source") == "Lidarr" else None
+    rg = music.album_rgids(sources, {**it, "albums": [a]}, mbid, known, la, []).get(a["path"])
+    if not rg:
+        raise HTTPException(400, f"Couldn't identify “{a['name']}” on MusicBrainz.")
+    set_match(it["id"], albums={**(m.get("albums") or {}), a["path"]: rg})
+    return sources.caa_covers(rg) + sources.fanart_list(fa, "cover", rg)
 
 
 @app.get("/api/images")
@@ -623,6 +755,14 @@ def images(id: str, kind: str):
     it = get_item(id)
     if not valid_kind(it, kind):
         raise HTTPException(400, "Unknown artwork")
+    if it["kind"] == "artist":
+        try:
+            opts = music_options(it, kind)
+        except MusicError as e:
+            raise HTTPException(400, str(e))
+        return {"images": [{"path": o["url"], "thumb": o["thumb"], "full": o["full"], "lang": None, "source": o["source"],
+                            "likes": o["likes"], "width": None, "height": None, "best": n == 0}
+                           for n, o in enumerate(opts[:80])]}
     try:
         tid = ensure_match(id)
         save_store()
@@ -651,12 +791,14 @@ def images(id: str, kind: str):
 class SetImage(BaseModel):
     id: str
     kind: str
-    path: str   # a TMDB file_path, e.g. /abc.jpg
+    path: str   # a TMDB file_path, e.g. /abc.jpg; for music, one of the URLs /api/images offered
 
 
 @app.post("/api/set-image")
 def set_image(body: SetImage):
     it = get_item(body.id)
+    if it["kind"] == "artist":
+        return set_music_image(it, body)
     if not valid_kind(it, body.kind) or not body.path.startswith("/") or "/" in body.path[1:] or ".." in body.path:
         raise HTTPException(400, "Bad request")
     k = body.kind
@@ -685,6 +827,30 @@ def set_image(body: SetImage):
     return view(get_item(body.id), full=True)
 
 
+def set_music_image(it, body):
+    if not valid_kind(it, body.kind):
+        raise HTTPException(400, "Bad request")
+    try:
+        offered = {o["url"] for o in music_options(it, body.kind)}
+    except MusicError as e:
+        raise HTTPException(400, str(e))
+    if body.path not in offered:   # only download what the picker showed
+        raise HTTPException(400, "That image isn't one of the options")
+    if body.kind.startswith("album"):
+        folder, names, default = MUSIC_DIR / it["albums"][int(body.kind[5:])]["path"], music.COVER_NAMES, music.COVER_DEFAULT
+    else:
+        folder, names, default = MUSIC_DIR / it["file"], music.ARTIST_ART[body.kind], music.ARTIST_DEFAULT[body.kind]
+    out = []
+    if not writer.put_image(body.path, folder, names, default, True, out):
+        raise HTTPException(502, "; ".join(out) or "Couldn't save the image")
+    m = match_of(it["id"])
+    set_match(it["id"], written_at=time.time(), log=([{"t": time.time(), "lines": out}] + (m.get("log") or []))[:10])
+    save_store()
+    note(f"{it['name']}: {out[0]}", it["id"])
+    rescan_item(it["id"])
+    return view(get_item(it["id"]), full=True)
+
+
 # ------------------------------------------------------------------ settings
 class SettingsIn(BaseModel):
     tmdb_key: str | None = None
@@ -692,6 +858,9 @@ class SettingsIn(BaseModel):
     auto_intros: bool | None = None
     rescan_hours: float | None = None
     auto_write: bool | None = None
+    fanart_key: str | None = None
+    lidarr_url: str | None = None
+    lidarr_key: str | None = None
     new_marker_key: bool = False
 
 
@@ -703,7 +872,9 @@ def settings_view():
             "language": s.get("language"), "auto_intros": s.get("auto_intros"),
             "rescan_hours": s.get("rescan_hours", 6), "auto_write": bool(s.get("auto_write")),
             "marker_api_key": s.get("marker_api_key"),
-            "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR)}
+            "fanart_key_set": bool(s.get("fanart_key")), "lidarr_url": s.get("lidarr_url") or "",
+            "lidarr_key_set": bool(s.get("lidarr_key")),
+            "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
 
 
 @app.get("/api/settings")
@@ -725,6 +896,12 @@ def post_settings(body: SettingsIn):
             s["rescan_hours"] = max(0.0, body.rescan_hours)
         if body.auto_intros is not None:
             s["auto_intros"] = body.auto_intros
+        if body.fanart_key is not None:
+            s["fanart_key"] = body.fanart_key.strip()
+        if body.lidarr_url is not None:
+            s["lidarr_url"] = body.lidarr_url.strip().rstrip("/")
+        if body.lidarr_key is not None:
+            s["lidarr_key"] = body.lidarr_key.strip()
         if body.new_marker_key:
             s["marker_api_key"] = secrets.token_urlsafe(24)
     save_store()
@@ -733,6 +910,14 @@ def post_settings(body: SettingsIn):
             tmdb.get("/configuration")
         except TMDBError as e:
             raise HTTPException(400, str(e))
+    if body.lidarr_url is not None or body.lidarr_key:
+        sources._lidarr["artists"] = None
+        if setting("lidarr_url") and setting("lidarr_key"):
+            try:
+                if sources.lidarr("system/status") is None:
+                    raise MusicError("Lidarr wasn't found at that address")
+            except MusicError as e:
+                raise HTTPException(400, f"Saved, but {e}")
     return settings_view()
 
 

@@ -8,7 +8,7 @@ and serves those markers to other apps.
 
 ## What it does (first version)
 
-- **Scan** the movie and TV folders. Category folders such as `movies-kids` or
+- **Scan** the movie, TV and music folders. Category folders such as `movies-kids` or
   `shows-horror` appear as categories. Each title is marked with what it is
   missing: `.nfo`, poster, fanart, clear logo, season posters and episode `.nfo`s.
 - **Match** against TMDB. Ids already in a folder name (`{tmdb-949}`,
@@ -52,6 +52,31 @@ and serves those markers to other apps.
 Posters and logos come in the metadata language first, then English. Fanart
 comes textless first.
 
+## Music
+
+The Music tab lists one row per artist folder in the music library (Lidarr's
+layout: `Artist/Album (Year)/tracks`; `CD1/`, `Disc 2/` subfolders count as
+part of the album). Curator adds artwork only. It writes no music `.nfo` files
+and never touches the audio files or their tags.
+
+| Where | Files | Source |
+|---|---|---|
+| Artist folder | `folder.jpg` (artist photo), `fanart.jpg`, `logo.png` | [fanart.tv](https://fanart.tv) (needs a free personal API key) |
+| Album folder | `cover.jpg` | [Cover Art Archive](https://coverartarchive.org), then fanart.tv |
+
+An album already has a cover if it holds any of `cover`, `folder`, `albumart`,
+`front` or `album` (`.jpg`/`.png`), so the `albumart.jpg` files from older
+tools count and are never duplicated.
+
+Which artist and album a folder is: with Lidarr's address and API key in
+Settings, Curator uses the MusicBrainz ids Lidarr already has. Folders Lidarr
+doesn't know are looked up on [MusicBrainz](https://musicbrainz.org) by name,
+and only an unambiguous result is accepted (two bands with the same name wait
+for you to pick). Folders named `Compilations`, `Various Artists` or
+`Soundtracks` are treated as various-artists albums: covers only. MusicBrainz
+allows one request a second and is sometimes overloaded; albums it can't
+answer for are retried on the next run.
+
 Not in this version: recap and credits markers, renaming files, editing
 metadata by hand, and sending markers to Jellyfin.
 
@@ -92,14 +117,15 @@ markers at all and does its own intro detection.
 
 ## Running it
 
-Unraid: use `unraid/curator.xml`. The Movies and TV folders are mounted
+Unraid: use `unraid/curator.xml`. The Movies, TV and Music folders are mounted
 read-write. Set `PUID`/`PGID` (99/100 on Unraid) so new files get the usual
 owner. Get a TMDB key at https://www.themoviedb.org/settings/api and either
 set `TMDB_API_KEY` or enter it in Settings.
 
 | Variable | Default | |
 |---|---|---|
-| `MOVIES_DIR` / `TV_DIR` | `/movies` / `/tv` | Library folders |
+| `MOVIES_DIR` / `TV_DIR` / `MUSIC_DIR` | `/movies` / `/tv` / `/music` | Library folders |
+| `MUSICBRAINZ_CONTACT` | | Optional: a URL or e-mail added to the User-Agent MusicBrainz asks clients to send |
 | `DATA_DIR` | `/data` | Settings, matches, markers, users. Back it up. |
 | `CACHE_DIR` | `/cache` | Library index, TMDB responses, thumbnails. Safe to delete. |
 | `TMDB_API_KEY` | | Used when no key is saved in Settings |
@@ -143,6 +169,12 @@ This product uses TMDB and the TMDB APIs but is not endorsed, certified, or othe
 under Settings → About, as [TMDB's API terms](https://www.themoviedb.org/api-terms-of-use)
 require. TMDB's API is free for non-commercial use; commercial use needs an
 agreement with TMDB. TMDB responses are cached for 7 days (the terms allow up to 6 months).
+
+Music: artist and album data from [MusicBrainz](https://musicbrainz.org)
+(core data CC0), album covers from the [Cover Art Archive](https://coverartarchive.org)
+(a MusicBrainz and Internet Archive project), and artist photos, backgrounds,
+logos and more covers from [fanart.tv](https://fanart.tv), whose images are
+contributed by its users. Settings → About credits all three.
 
 The Docker image includes [FFmpeg](https://ffmpeg.org/) and
 [Chromaprint](https://acoustid.org/chromaprint) from Debian (LGPL/GPL; the

@@ -80,6 +80,10 @@
   .art .f img, .art .f .none { width: 260px; height: 146px; object-fit: cover; }
   .art .l img, .art .l .none { width: 180px; height: 70px; object-fit: contain; background: #2a2e36; padding: 6px; }
   .art .s img, .art .s .none { width: 66px; height: 99px; object-fit: cover; }
+  img.thumb.sq { height: 44px; object-fit: cover; }
+  .art .a img, .art .a .none { width: 110px; height: 110px; object-fit: cover; }
+  .art .a { width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .art .sq img, .art .sq .none { width: 165px; height: 165px; object-fit: cover; }
   .none { display: flex !important; align-items: center; justify-content: center; color: #5b616b; font-size: 11px; border: 1px dashed var(--line); }
   .cands { display: grid; gap: 8px; }
   .cand { display: flex; gap: 10px; padding: 8px; border: 1px solid var(--line); border-radius: var(--r); align-items: flex-start; }
@@ -137,6 +141,7 @@
   <nav>
     <button data-tab="movie" class="on">Movies</button>
     <button data-tab="show">TV shows</button>
+    <button data-tab="artist">Music</button>
     <button data-tab="activity">Activity</button>
     <button data-tab="settings">Settings</button>
   </nav>
@@ -147,6 +152,8 @@
 <main>
   <div id="keyBanner" class="banner" hidden>Curator needs a TMDB API key to look anything up.
     <button class="link" data-goto="settings">Add one in Settings</button>.</div>
+  <div id="fanartBanner" class="banner" hidden>Album covers work without a key, but artist photos, backgrounds and logos come from fanart.tv.
+    <button class="link" data-goto="settings">Add a fanart.tv key in Settings</button>.</div>
 
   <section id="libView">
     <div class="controls" id="controls">
@@ -158,11 +165,13 @@
         <option value="missing">Missing something</option>
         <option value="review">Needs a match picked</option>
         <option value="unmatched">Not matched yet</option>
-        <option value="poster">No poster</option>
+        <option value="poster" data-video>No poster</option>
+        <option value="poster" data-music>No artist photo</option>
         <option value="fanart">No fanart</option>
         <option value="logo">No clear logo</option>
-        <option value="nfo">No .nfo</option>
-        <option value="eps">Episodes without .nfo</option>
+        <option value="nfo" data-video>No .nfo</option>
+        <option value="eps" data-video>Episodes without .nfo</option>
+        <option value="covers" data-music>Albums without a cover</option>
         <option value="broken">Broken files</option>
         <option value="complete">Complete</option>
         <option value="error">Errors</option>
@@ -202,6 +211,19 @@
         <input type="text" id="sLang" placeholder="en-US">
         <span class="help">Used for titles, plots and which posters and logos are preferred.</span>
       </label>
+      <h3 style="margin:8px 0 -6px">Music</h3>
+      <label>fanart.tv API key
+        <input type="password" id="sFanart" placeholder="Personal API key" autocomplete="off">
+        <span class="help">Artist photos, backgrounds and logos. Get a free personal key at <a href="https://fanart.tv/get-an-api-key/" target="_blank" rel="noopener">fanart.tv/get-an-api-key</a>. Album covers come from the Cover Art Archive and need no key.</span>
+      </label>
+      <label>Lidarr address
+        <input type="text" id="sLidarrUrl" placeholder="http://192.168.1.10:8686">
+        <span class="help">Optional. Curator then uses the MusicBrainz ids Lidarr already has for each artist and album, instead of searching by folder name.</span>
+      </label>
+      <label>Lidarr API key
+        <input type="password" id="sLidarrKey" placeholder="Lidarr → Settings → General → API Key" autocomplete="off">
+      </label>
+      <h3 style="margin:8px 0 -6px">Library</h3>
       <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros automatically after writing a show's files</label>
       <label class="row-flex"><input type="checkbox" class="chk" id="sAuto"> Fill in missing files automatically after each scan</label>
       <p class="help" style="margin:-12px 0 0">Writes the missing .nfo files and artwork of every title Curator can match with confidence, so new downloads get theirs within one rescan. Titles that need a match picked are left for you. Existing files are never replaced.</p>
@@ -225,6 +247,9 @@
           <span>Metadata and artwork come from <a href="https://www.themoviedb.org/" target="_blank" rel="noopener">The Movie Database (TMDB)</a>.
             This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.</span>
         </div>
+        <p class="help" style="margin:10px 0 0">Music: artist and album data from <a href="https://musicbrainz.org/" target="_blank" rel="noopener">MusicBrainz</a>,
+          album covers from the <a href="https://coverartarchive.org/" target="_blank" rel="noopener">Cover Art Archive</a>, and artist photos,
+          backgrounds, logos and more covers from <a href="https://fanart.tv/" target="_blank" rel="noopener">fanart.tv</a>.</p>
         <p class="help" style="margin:10px 0 0">Intro detection uses <a href="https://ffmpeg.org/" target="_blank" rel="noopener">FFmpeg</a>
           and <a href="https://acoustid.org/chromaprint" target="_blank" rel="noopener">Chromaprint</a> (LGPL). Curator is built with
           FastAPI, Uvicorn, Pillow and NumPy; their licenses are listed in the
@@ -282,7 +307,8 @@ function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.ad
 // ------------------------------------------------------------ library
 async function loadLibrary() {
   lib = await api("/api/library");
-  $("#keyBanner").hidden = lib.has_key;
+  $("#keyBanner").hidden = lib.has_key || tab === "artist";
+  $("#fanartBanner").hidden = lib.has_fanart_key || tab !== "artist";
   renderCats(); render();
 }
 function itemsOfTab() { return lib.items.filter(i => i.kind === tab); }
@@ -299,8 +325,10 @@ function matches(i) {
   switch (f) {
     case "missing": return m.length > 0;
     case "review": return i.match?.state === "review";
-    case "unmatched": return !i.match?.tmdb_id;
-    case "poster": case "fanart": case "logo": case "nfo": return m.includes(f);
+    case "unmatched": return !i.match?.ref;
+    case "poster": return i.kind === "artist" ? !i.has.poster : m.includes(f);
+    case "fanart": case "logo": case "nfo": return m.includes(f);
+    case "covers": return m.includes("album covers");
     case "eps": return m.includes("episode nfos");
     case "broken": return i.broken_count > 0;
     case "complete": return m.length === 0;
@@ -312,6 +340,12 @@ function filtered() { return itemsOfTab().filter(matches); }
 function badge(ok, label, part) { return `<span class="b ${ok ? "ok" : part ? "part" : "no"}">${label}</span>`; }
 function filesCell(i) {
   const h = i.has;
+  if (i.kind === "artist") {
+    let s = (i.various ? `<span class="sub">Various artists</span>` : badge(h.poster, "Photo") + badge(h.fanart, "Fanart") + badge(h.logo, "Logo")) + `<br>`
+          + badge(h.covers >= i.album_count, `Covers ${h.covers}/${i.album_count}`, h.covers > 0);
+    if (i.broken_count) s += ` <span class="b no" title="Files that exist but aren't valid images or are empty">${i.broken_count} broken</span>`;
+    return s;
+  }
   let s = badge(h.nfo, "NFO") + badge(h.poster, "Poster") + badge(h.fanart, "Fanart") + badge(h.logo, "Logo");
   if (i.kind === "show") {
     const ns = i.seasons.length, ne = i.episode_count;
@@ -336,7 +370,8 @@ function fileHits(i) {
   return shown.length ? `<div class="hits">${shown.map(p => `<div>${esc(p.split("/").pop())}</div>`).join("")}</div>` : "";
 }
 function rowHtml(i) {
-  const v = i.has.poster ? `<img class="thumb" loading="lazy" src="/api/art?id=${encodeURIComponent(i.id)}&kind=poster&w=80&v=${i.match?.written_at||0}" alt="">` : `<div class="thumb"></div>`;
+  const tk = i.kind === "artist" ? i.thumb : (i.has.poster ? "poster" : null);
+  const v = tk ? `<img class="thumb${i.kind === "artist" ? " sq" : ""}" loading="lazy" src="/api/art?id=${encodeURIComponent(i.id)}&kind=${tk}&w=80&v=${i.match?.written_at||0}" alt="">` : `<div class="thumb"></div>`;
   const guess = i.guess_title + (i.guess_year ? ` (${i.guess_year})` : "");
   return `<tr class="row ${selected.has(i.id) ? "sel" : ""}" data-id="${esc(i.id)}">
     <td><input type="checkbox" class="chk" ${selected.has(i.id) ? "checked" : ""}></td>
@@ -349,9 +384,9 @@ function rowHtml(i) {
 function render() {
   const list = filtered();
   const all = itemsOfTab();
-  $("#counts").textContent = `${list.length} of ${all.length} ${tab === "movie" ? "movies" : "shows"} · ${all.filter(i => i.missing.length).length} missing something`;
+  $("#counts").textContent = `${list.length} of ${all.length} ${{movie: "movies", show: "shows", artist: "artists"}[tab]} · ${all.filter(i => i.missing.length).length} missing something`;
   $("#rows").innerHTML = list.slice(0, limit).map(rowHtml).join("") ||
-    `<tr><td colspan="6" class="sub" style="padding:24px 8px">${lib.scanning ? "Scanning the library…" : (lib.roots && !lib.roots[tab === "movie" ? "movies" : "tv"]) ? "This library folder isn't mounted." : "Nothing matches."}</td></tr>`;
+    `<tr><td colspan="6" class="sub" style="padding:24px 8px">${lib.scanning ? "Scanning the library…" : (lib.roots && !lib.roots[{movie: "movies", show: "tv", artist: "music"}[tab]]) ? "This library folder isn't mounted." : "Nothing matches."}</td></tr>`;
   $("#more").hidden = list.length <= limit;
   updateBulk();
 }
@@ -421,29 +456,41 @@ async function openItem(id, fresh = false) {
   }
   if (openId !== id) return;
   $("#dTitle").textContent = i.name;
-  $("#dSub").textContent = `${i.kind === "movie" ? "Movie" : "TV show"} · ${i.file}`;
+  const music = i.kind === "artist";
+  $("#dSub").textContent = `${{movie: "Movie", show: "TV show", artist: "Artist"}[i.kind]} · ${i.file}`;
   const v = i.match?.written_at || 0, m = i.match;
-  let h = `<div class="art">${artFig(id, "poster", "p", "Poster", i.has.poster, v)}${artFig(id, "fanart", "f", "Fanart", i.has.fanart, v)}${artFig(id, "logo", "l", "Clear logo", i.has.logo, v)}</div>`;
+  let h = music
+    ? (i.various ? `<p class="sub">Albums by various artists: only album covers apply here.</p>`
+       : `<div class="art">${artFig(id, "poster", "sq", "Artist photo", i.has.poster, v)}${artFig(id, "fanart", "f", "Fanart", i.has.fanart, v)}${artFig(id, "logo", "l", "Logo", i.has.logo, v)}</div>`)
+    : `<div class="art">${artFig(id, "poster", "p", "Poster", i.has.poster, v)}${artFig(id, "fanart", "f", "Fanart", i.has.fanart, v)}${artFig(id, "logo", "l", "Clear logo", i.has.logo, v)}</div>`;
+  if (music && i.albums.length) {
+    h += `<h3>Albums · ${i.has.covers} of ${i.albums.length} with a cover</h3><div class="art">` +
+      i.albums.map((a, n) => artFig(id, "album" + n, "a", a.name, a.has_cover, v)).join("") + `</div>`;
+    if (i.loose_tracks) h += `<p class="sub">${i.loose_tracks} track(s) sit directly in the artist folder, outside any album.</p>`;
+  }
   if (i.kind === "show" && i.seasons.length) {
     h += `<h3>Season posters</h3><div class="art">` + i.seasons.map(s => artFig(id, "season" + s, "s", s === 0 ? "Specials" : "Season " + s, true, v)).join("") + `</div>`;
   }
   h += `<h3>Match</h3>`;
   if (i.queued) h += `<p class="sub">${i.queued === "working" ? "Working on it now…" : "Queued."}</p>`;
-  if (m?.tmdb_id) {
+  if (m?.mbid) {
+    h += `<p>${esc(m.title)} · <a href="https://musicbrainz.org/artist/${esc(m.mbid)}" target="_blank" rel="noopener">MusicBrainz</a>
+          <span class="sub">${m.state === "picked" ? "· picked by hand" : ""}</span></p>`;
+  } else if (m?.tmdb_id) {
     const url = `https://www.themoviedb.org/${i.kind === "movie" ? "movie" : "tv"}/${m.tmdb_id}`;
     h += `<p>${esc(m.title)}${m.year ? ` (${m.year})` : ""} · <a href="${url}" target="_blank" rel="noopener">TMDB ${m.tmdb_id}</a>
           <span class="sub">${m.state === "picked" ? "· picked by hand" : ""}</span></p>`;
   } else if (m?.state === "review") {
-    h += `<p class="state-review">TMDB had more than one likely answer. Pick the right one:</p>`;
+    h += `<p class="state-review">${music ? "MusicBrainz" : "TMDB"} had more than one likely answer. Pick the right one:</p>`;
   } else {
     h += `<p class="sub">Not matched yet. Curator guesses “${esc(i.guess_title)}${i.guess_year ? ` (${i.guess_year})` : ""}”${Object.keys(i.ids).length ? ` and found ids: ${esc(Object.entries(i.ids).map(([k, x]) => k + " " + x).join(", "))}` : ""}.</p>`;
   }
   if (m?.error) h += `<p class="state-error">${esc(m.error)}</p>`;
   const cands = i.candidates || [];
-  if (cands.length && !(m?.tmdb_id && m.state !== "review")) h += `<div class="cands">${cands.map(c => candHtml(c, m)).join("")}</div>`;
+  if (cands.length && !(m?.ref && m.state !== "review")) h += `<div class="cands">${cands.map(c => candHtml(c, m)).join("")}</div>`;
   h += `<div class="row-flex" style="margin-top:10px">
-          <input type="search" id="sq" placeholder="Search TMDB" value="${esc(i.guess_title)}" style="flex:1;min-width:180px">
-          <input type="text" id="sy" placeholder="Year" value="${i.guess_year || ""}" style="width:72px">
+          <input type="search" id="sq" placeholder="Search ${music ? "MusicBrainz" : "TMDB"}" value="${esc(i.guess_title)}" style="flex:1;min-width:180px">
+          <input type="text" id="sy" placeholder="Year" value="${i.guess_year || ""}" style="width:72px" ${music ? "hidden" : ""}>
           <button id="sgo">Search</button></div><div class="cands" id="sres" style="margin-top:8px"></div>`;
   h += `<h3>Files</h3><div class="row-flex">
           <button class="primary" id="dWrite">Write missing files</button>
@@ -481,7 +528,9 @@ async function openItem(id, fresh = false) {
   $("#sq").onkeydown = e => { if (e.key === "Enter") doSearch(); };
   $("#dBody").querySelectorAll(".cands").forEach(el => el.onclick = async e => {
     const b = e.target.closest("button[data-pick]"); if (!b) return;
-    await api("/api/pick", {method: "POST", body: {id, tmdb_id: +b.dataset.pick}});
+    try {
+      await api("/api/pick", {method: "POST", body: music ? {id, ref: b.dataset.pick} : {id, tmdb_id: +b.dataset.pick}});
+    } catch (err) { toast(err.message); return; }
     toast("Match saved"); await loadLibrary(); openItem(id);
   });
   $("#dWrite").onclick = async () => { await api("/api/write", {method: "POST", body: {ids: [id]}}); toast("Queued"); poll(); setTimeout(() => openItem(id), 300); };
@@ -493,11 +542,11 @@ async function openItem(id, fresh = false) {
   if ($("#dUnmatch")) $("#dUnmatch").onclick = async () => { await api("/api/unmatch", {method: "POST", body: {ids: [id]}}); await loadLibrary(); openItem(id); };
 }
 function candHtml(c, m) {
-  const cur = m?.tmdb_id === c.id;
+  const cur = m?.ref === c.id;
   return `<div class="cand ${cur ? "cur" : ""}">${c.poster ? `<img src="${esc(c.poster)}" alt="" loading="lazy">` : `<img alt="">`}
     <div style="flex:1"><div class="name">${esc(c.title)}${c.year ? ` (${c.year})` : ""}${c.score != null ? ` <span class="sub">· score ${c.score}</span>` : ""}</div>
     ${c.original_title && c.original_title !== c.title ? `<div class="sub">${esc(c.original_title)}</div>` : ""}<div class="ov">${esc(c.overview)}</div></div>
-    <button data-pick="${c.id}" ${cur ? "disabled" : ""}>${cur ? "Current" : "Use this"}</button></div>`;
+    <button data-pick="${esc(c.id)}" ${cur ? "disabled" : ""}>${cur ? "Current" : "Use this"}</button></div>`;
 }
 function closeDrawer() { openId = null; $("#drawer").classList.remove("open"); $("#drawer").setAttribute("aria-hidden", "true"); }
 $("#dClose").onclick = closeDrawer;
@@ -512,10 +561,16 @@ document.addEventListener("keydown", e => {
 });
 
 // ------------------------------------------------------------ image viewer
-const KIND_LABEL = k => k === "poster" ? "Poster" : k === "fanart" ? "Fanart" : k === "logo" ? "Clear logo" : k === "season0" ? "Specials poster" : "Season " + k.slice(6) + " poster";
+const KIND_LABEL = (k, item = vw?.item) => {
+  if (item?.kind === "artist") {
+    if (k.startsWith("album")) return `Cover of “${item.albums[+k.slice(5)]?.name ?? "?"}”`;
+    return {poster: "Artist photo", fanart: "Fanart", logo: "Logo"}[k];
+  }
+  return k === "poster" ? "Poster" : k === "fanart" ? "Fanart" : k === "logo" ? "Clear logo" : k === "season0" ? "Specials poster" : "Season " + k.slice(6) + " poster";
+};
 let vw = null;   // {item, kind, kinds, preview, stamp}
 function openViewer(item, kind) {
-  const kinds = ["poster", "fanart", "logo", ...(item.seasons || []).map(n => "season" + n)];
+  const kinds = ["poster", "fanart", "logo", ...(item.seasons || []).map(n => "season" + n), ...(item.albums || []).map((a, n) => "album" + n)];
   vw = {item, kind, kinds, preview: null, stamp: Date.now(), list: null};
   $("#viewer").hidden = false;
   $("#vPicker").hidden = true;
@@ -550,17 +605,22 @@ async function findReplacement() {
   const {item, kind} = vw;
   const pk = $("#vPicker");
   pk.hidden = false;
-  pk.innerHTML = `<span class="sub">Looking on TMDB…</span>`;
+  const where = item.kind === "artist" ? (kind.startsWith("album") ? "the Cover Art Archive and fanart.tv" : "fanart.tv") : "TMDB";
+  pk.innerHTML = `<span class="sub">Looking on ${where}…</span>`;
   try {
     const r = await api(`/api/images?id=${encodeURIComponent(item.id)}&kind=${kind}`);
     if (vw?.kind !== kind) return;
     vw.list = r.images;
-    if (!r.images.length) { pk.innerHTML = `<span class="sub">TMDB has no ${esc(KIND_LABEL(kind).toLowerCase())} for this title.</span>`; return; }
+    if (!r.images.length) { pk.innerHTML = `<span class="sub">Nothing found on ${where} for this.</span>`; return; }
     pk.innerHTML = `<div class="grid ${kind === "fanart" || kind === "logo" ? "wide" : ""}">` + r.images.map((im, n) =>
       `<div class="opt" data-n="${n}"><img loading="lazy" src="${esc(im.thumb)}" alt="">
-        ${im.width}×${im.height} · ${esc(im.lang || "no text")}${im.best ? " · Curator's pick" : ""}</div>`).join("") + `</div>`;
+        ${optLabel(im)}${im.best ? " · Curator's pick" : ""}</div>`).join("") + `</div>`;
     pk.querySelectorAll(".opt").forEach(o => o.onclick = () => preview(+o.dataset.n));
   } catch (e) { pk.innerHTML = `<span class="state-error">${esc(e.message)}</span>`; }
+}
+function optLabel(im) {
+  if (im.source) return esc(im.source) + (im.likes ? ` · ${im.likes} like${im.likes === 1 ? "" : "s"}` : "");
+  return `${im.width}×${im.height} · ${esc(im.lang || "no text")}`;
 }
 function preview(n) {
   const im = vw.list[n];
@@ -568,7 +628,8 @@ function preview(n) {
   $("#vPicker").querySelectorAll(".opt").forEach(o => o.classList.toggle("on", +o.dataset.n === n));
   $("#vStage").querySelector("img, .empty")?.remove();
   $("#vStage").insertAdjacentHTML("afterbegin", `<img src="${esc(im.full)}" alt="">`);
-  $("#vInfo").textContent = `TMDB option · ${im.width}×${im.height} · ${im.lang || "no text"}`;
+  $("#vInfo").textContent = im.source ? `${im.source} option` : `TMDB option · ${im.width}×${im.height} · ${im.lang || "no text"}`;
+  $("#vStage img").onload = e => { $("#vInfo").textContent += ` · ${e.target.naturalWidth}×${e.target.naturalHeight}`; };
   $("#vUse").hidden = false;
   $("#vBack").hidden = !(vw.item.art_files || {})[vw.kind];
 }
@@ -595,10 +656,20 @@ $("#vStage").addEventListener("click", e => { if (e.target.id === "vStage") clos
 // ------------------------------------------------------------ tabs
 function setTab(t) {
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
-  $("#libView").hidden = !(t === "movie" || t === "show");
+  const isLib = t === "movie" || t === "show" || t === "artist";
+  $("#libView").hidden = !isLib;
   $("#activityView").hidden = t !== "activity";
   $("#settingsView").hidden = t !== "settings";
-  if (t === "movie" || t === "show") { if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } } renderCats(); render(); }
+  if (isLib) { if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } } renderCats(); render(); }
+  if (isLib) {
+    document.querySelectorAll("#filter option[data-video]").forEach(o => o.hidden = t === "artist");
+    document.querySelectorAll("#filter option[data-music]").forEach(o => o.hidden = t !== "artist");
+    const sel = $("#filter").selectedOptions[0];
+    if (sel?.hidden) { $("#filter").value = ""; render(); }
+    $("#keyBanner").hidden = lib.has_key || t === "artist";
+    $("#fanartBanner").hidden = lib.has_fanart_key || t !== "artist";
+    $("#bIntros").hidden = t !== "show";
+  }
   if (t === "settings") loadSettings();
   if (t === "activity") poll();
   history.replaceState(null, "", "#" + t);
@@ -636,13 +707,19 @@ async function loadSettings() {
   $("#sRescan").value = s.rescan_hours ?? 6;
   $("#sAuto").checked = !!s.auto_write;
   $("#sMk").textContent = s.marker_api_key;
-  $("#sDirs").innerHTML = `Movies folder: <code>${esc(s.movies_dir)}</code> · TV folder: <code>${esc(s.tv_dir)}</code>`;
+  $("#sDirs").innerHTML = `Movies folder: <code>${esc(s.movies_dir)}</code> · TV folder: <code>${esc(s.tv_dir)}</code> · Music folder: <code>${esc(s.music_dir)}</code>`;
+  $("#sFanart").value = ""; $("#sFanart").placeholder = s.fanart_key_set ? "Saved. Type to replace." : "Personal API key";
+  $("#sLidarrUrl").value = s.lidarr_url || "";
+  $("#sLidarrKey").value = ""; $("#sLidarrKey").placeholder = s.lidarr_key_set ? "Saved. Type to replace." : "Lidarr → Settings → General → API Key";
 }
 $("#sSave").onclick = async () => {
   const body = {language: $("#sLang").value, auto_intros: $("#sIntros").checked, auto_write: $("#sAuto").checked};
   const hrs = parseFloat($("#sRescan").value);
   if (!Number.isNaN(hrs)) body.rescan_hours = hrs;
   if ($("#sKey").value.trim()) body.tmdb_key = $("#sKey").value.trim();
+  if ($("#sFanart").value.trim()) body.fanart_key = $("#sFanart").value.trim();
+  body.lidarr_url = $("#sLidarrUrl").value.trim();
+  if ($("#sLidarrKey").value.trim()) body.lidarr_key = $("#sLidarrKey").value.trim();
   try { await api("/api/settings", {method: "POST", body}); toast("Saved"); loadSettings(); loadLibrary(); }
   catch (e) { toast(e.message); }
 };
@@ -661,7 +738,7 @@ new ResizeObserver(() => {
 }).observe($("#drawer .head"));
 
 const start = (location.hash || "#movie").slice(1);
-loadLibrary().then(() => { setTab(["movie", "show", "activity", "settings"].includes(start) ? start : "movie"); poll(); });
+loadLibrary().then(() => { setTab(["movie", "show", "artist", "activity", "settings"].includes(start) ? start : "movie"); poll(); });
 </script>
 </body>
 </html>

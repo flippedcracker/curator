@@ -35,6 +35,9 @@
   .pill.busy { color: var(--accent); border-color: #5a4622; }
   main { padding: 16px 20px 80px; }
   .banner { background: #2b2414; border: 1px solid #5a4622; border-radius: var(--r); padding: 10px 14px; margin-bottom: 14px; }
+  /* Search and bulk buttons stay in view under the header while the list scrolls. */
+  .controls { position: sticky; top: var(--hdr, 55px); z-index: 4; background: var(--bg); margin: -8px -20px 0; padding: 8px 20px 2px; }
+  thead th { position: sticky; top: calc(var(--hdr, 55px) + var(--ctl, 120px)); background: var(--bg); z-index: 3; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
   .toolbar input[type=search] { width: 260px; }
   .counts { color: var(--dim); font-size: 13px; }
@@ -137,6 +140,7 @@
     <button class="link" data-goto="settings">Add one in Settings</button>.</div>
 
   <section id="libView">
+    <div class="controls" id="controls">
     <div class="toolbar">
       <input type="search" id="q" placeholder="Search titles and file names">
       <select id="cat"></select>
@@ -163,6 +167,7 @@
       <button id="bWrite" class="primary" disabled title="Match if needed, then write any missing .nfo files and artwork">Write missing files</button>
       <button id="bReplace" disabled title="Rewrite every .nfo and artwork file, replacing what is there">Replace all files</button>
       <button id="bIntros" disabled hidden title="Find intro markers for every season of the selected shows">Detect intros</button>
+    </div>
     </div>
     <table>
       <thead><tr>
@@ -606,6 +611,12 @@ $("#sMkNew").onclick = async () => {
   if (!confirm("Make a new marker API key? Apps using the old key will stop getting markers until they're given the new one.")) return;
   await api("/api/settings", {method: "POST", body: {new_marker_key: true}}); loadSettings();
 };
+
+// Heights of the sticky header and controls, so each sticky layer sits right under the one above.
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--hdr", $("header").offsetHeight + "px");
+  document.documentElement.style.setProperty("--ctl", $("#controls").offsetHeight + "px");
+}).observe(document.body);
 
 const start = (location.hash || "#movie").slice(1);
 loadLibrary().then(() => { setTab(["movie", "show", "activity", "settings"].includes(start) ? start : "movie"); poll(); });

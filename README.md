@@ -118,3 +118,21 @@ Delete `.dev/real` to start again from fresh copies.
 
 Curator writes into the library folders, so in development point it at
 copies, never at the real shares.
+
+## Credits
+
+<a href="https://www.themoviedb.org/"><img src="app/static/tmdb.svg" alt="TMDB" height="14"></a>
+
+Metadata and artwork come from [The Movie Database (TMDB)](https://www.themoviedb.org/).
+This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB. Curator shows this notice and TMDB's logo at the bottom of every page and
+under Settings → About, as [TMDB's API terms](https://www.themoviedb.org/api-terms-of-use)
+require. TMDB's API is free for non-commercial use; commercial use needs an
+agreement with TMDB. TMDB responses are cached for 7 days (the terms allow up to 6 months).
+
+The Docker image includes [FFmpeg](https://ffmpeg.org/) and
+[Chromaprint](https://acoustid.org/chromaprint) from Debian (LGPL/GPL; the
+license texts are in the image under `/usr/share/doc`). Python libraries:
+[FastAPI](https://github.com/fastapi/fastapi) (MIT),
+[Uvicorn](https://github.com/encode/uvicorn) (BSD-3-Clause),
+[Pillow](https://github.com/python-pillow/Pillow) (MIT-CMU),
+[NumPy](https://github.com/numpy/numpy) (BSD-3-Clause).

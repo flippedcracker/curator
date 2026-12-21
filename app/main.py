@@ -373,7 +373,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="Curator", lifespan=lifespan)
 app.include_router(auth.router)
-OPEN_PATHS = {"/login", "/api/me", "/api/logout", "/manifest.webmanifest", "/favicon.svg"}
+OPEN_PATHS = {"/login", "/api/me", "/api/logout", "/manifest.webmanifest", "/favicon.svg", "/tmdb.svg"}
 
 
 def marker_key_ok(request: Request) -> bool:
@@ -401,6 +401,13 @@ def page():
 @app.get("/favicon.svg")
 def favicon():
     return FileResponse(STATIC / "favicon.svg", media_type="image/svg+xml")
+
+
+@app.get("/tmdb.svg")
+def tmdb_logo():
+    """TMDB's approved logo, shown with the attribution notice TMDB's API terms require."""
+    return FileResponse(STATIC / "tmdb.svg", media_type="image/svg+xml",
+                        headers={"Cache-Control": "public, max-age=604800"})
 
 
 @app.get("/api/library")

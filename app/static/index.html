@@ -46,6 +46,7 @@
   tr.row { cursor: pointer; }
   tr.row:hover td { background: #1a1d22; }
   tr.row.sel td { background: #211e17; }
+  .hits { font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--accent); margin-top: 2px; word-break: break-all; }
   .thumb { width: 34px; height: 51px; border-radius: 3px; background: var(--panel2); object-fit: cover; display: block; }
   .name { font-weight: 500; }
   .sub { color: var(--dim); font-size: 12px; }
@@ -117,7 +118,7 @@
 
   <section id="libView">
     <div class="toolbar">
-      <input type="search" id="q" placeholder="Search titles">
+      <input type="search" id="q" placeholder="Search titles and file names">
       <select id="cat"></select>
       <select id="filter">
         <option value="">Everything</option>
@@ -223,7 +224,7 @@ function renderCats() {
 function matches(i) {
   const q = $("#q").value.trim().toLowerCase(), f = $("#filter").value, c = $("#cat").value;
   if (c && i.category !== c) return false;
-  if (q && !(`${i.name} ${i.match?.title || ""}`.toLowerCase().includes(q))) return false;
+  if (q && findHits && !findHits.hits[i.id]) return false;  // previous results stay until new ones arrive
   const m = i.missing;
   switch (f) {
     case "missing": return m.length > 0;
@@ -256,13 +257,19 @@ function matchCell(i) {
   if (m.state === "review") return `<span class="state-review">Pick a match</span>`;
   return `<span class="sub">${esc(m.title)}${m.year ? ` (${m.year})` : ""}</span>`;
 }
+function fileHits(i) {
+  const h = findHits && $("#q").value.trim() ? findHits.hits[i.id] : null;
+  if (!h) return "";
+  const shown = h.filter(p => p !== i.file);
+  return shown.length ? `<div class="hits">${shown.map(p => `<div>${esc(p.split("/").pop())}</div>`).join("")}</div>` : "";
+}
 function rowHtml(i) {
   const v = i.has.poster ? `<img class="thumb" loading="lazy" src="/api/art?id=${encodeURIComponent(i.id)}&kind=poster&w=80&v=${i.match?.written_at||0}" alt="">` : `<div class="thumb"></div>`;
   const guess = i.guess_title + (i.guess_year ? ` (${i.guess_year})` : "");
   return `<tr class="row ${selected.has(i.id) ? "sel" : ""}" data-id="${esc(i.id)}">
     <td><input type="checkbox" class="chk" ${selected.has(i.id) ? "checked" : ""}></td>
     <td>${v}</td>
-    <td><div class="name">${esc(i.name)}</div>${guess !== i.name ? `<div class="sub">${esc(guess)}</div>` : ""}</td>
+    <td><div class="name">${esc(i.name)}</div>${guess !== i.name ? `<div class="sub">${esc(guess)}</div>` : ""}${fileHits(i)}</td>
     <td class="hide-sm sub">${esc(i.category)}</td>
     <td>${filesCell(i)}</td>
     <td class="hide-sm">${matchCell(i)}</td></tr>`;
@@ -298,7 +305,20 @@ $("#selAll").addEventListener("change", e => {
   for (const i of filtered()) e.target.checked ? selected.add(i.id) : selected.delete(i.id);
   render();
 });
-for (const el of ["#q", "#filter", "#cat"]) $(el).addEventListener("input", () => { limit = 300; render(); });
+for (const el of ["#filter", "#cat"]) $(el).addEventListener("input", () => { limit = 300; render(); });
+// Search runs on the server over every file path, episode files included.
+let findHits = null, findTimer = null;
+async function runFind() {
+  const q = $("#q").value.trim().toLowerCase();
+  if (!q) { findHits = null; limit = 300; render(); return; }
+  try {
+    const r = await api(`/api/find?kind=${tab}&q=${encodeURIComponent(q)}`);
+    if ($("#q").value.trim().toLowerCase() !== q) return;   // typed more meanwhile
+    findHits = {q, hits: r.hits, truncated: r.truncated};
+  } catch (e) { toast(e.message); return; }
+  limit = 300; render();
+}
+$("#q").addEventListener("input", () => { clearTimeout(findTimer); findTimer = setTimeout(runFind, 250); });
 $("#moreBtn").onclick = () => { limit += 300; render(); };
 
 async function bulk(path, extra = {}, msg) {
@@ -408,7 +428,7 @@ function setTab(t) {
   $("#libView").hidden = !(t === "movie" || t === "show");
   $("#activityView").hidden = t !== "activity";
   $("#settingsView").hidden = t !== "settings";
-  if (t === "movie" || t === "show") { if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; } renderCats(); render(); }
+  if (t === "movie" || t === "show") { if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } } renderCats(); render(); }
   if (t === "settings") loadSettings();
   if (t === "activity") poll();
   history.replaceState(null, "", "#" + t);

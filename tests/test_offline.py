@@ -125,6 +125,12 @@ def test_end_to_end():
     assert h["season_posters"] == 1 and h["episode_nfos"] == 2 and h["episode_thumbs"] == 2
     assert "1 episode(s) weren't found" in main.store["matches"][show]["log"][0]["lines"][-1]
 
+    # File search covers episode files and needs every word.
+    hits = main.find("s01e02 chucky")["hits"]
+    assert list(hits) == [show] and hits[show][0].endswith("S01E02 - x WEBDL-1080p.mkv")
+    assert heat in main.find("bluray heat")["hits"] and not main.find("bluray nothere")["hits"]
+    assert heat in main.find("949")["hits"]  # by TMDB id
+
     # Nothing temporary left behind.
     assert not list(tmp.rglob("*.curator-tmp"))
 

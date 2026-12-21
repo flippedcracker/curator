@@ -348,6 +348,33 @@ def get_library():
             "has_key": bool(setting("tmdb_key")), "roots": {"movies": MOVIES_DIR.is_dir(), "tv": TV_DIR.is_dir()}}
 
 
+@app.get("/api/find")
+def find(q: str, kind: str = "", limit: int = 500):
+    """Search file paths (movie files, show folders and every episode file).
+    All words must appear, in any order, ignoring case. Returns item id -> matching paths."""
+    words = [w for w in q.lower().split() if w]
+    if not words:
+        return {"hits": {}}
+    hits, total = {}, 0
+    with lock:
+        items = list(index["items"].values())
+    for it in items:
+        if kind and it["kind"] != kind:
+            continue
+        m = match_of(it["id"])
+        base = f"{it['file']} {m.get('title') or ''} {' '.join(str(v) for v in it['ids'].values())} {m.get('tmdb_id') or ''}".lower()
+        paths = [it["file"]] if all(w in base for w in words) else []
+        for e in it.get("episodes", []):
+            if all(w in e["path"].lower() for w in words):
+                paths.append(e["path"])
+        if paths:
+            hits[it["id"]] = paths[:6] + ([f"…and {len(paths) - 6} more"] if len(paths) > 6 else [])
+            total += 1
+            if total >= limit:
+                break
+    return {"hits": hits, "truncated": total >= limit}
+
+
 @app.get("/api/item")
 def item(id: str):
     return view(get_item(id), full=True)

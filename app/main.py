@@ -140,12 +140,15 @@ def missing(it) -> list:
             out.append("season posters")
         if h.get("episode_nfos", 0) < len(it["episodes"]):
             out.append("episode nfos")
+    if it.get("broken"):
+        out.append("broken files")
     return out
 
 
 def view(it, full=False):
     m = match_of(it["id"])
     v = {k: it[k] for k in ("id", "kind", "category", "name", "file", "guess_title", "guess_year", "ids", "has")}
+    v["broken_count"] = len(it.get("broken", []))
     v["missing"] = missing(it)
     v["match"] = {k: m.get(k) for k in ("tmdb_id", "title", "year", "state", "error", "written_at")} if m else None
     v["queued"] = job_state["queued"].get(it["id"])
@@ -160,6 +163,7 @@ def view(it, full=False):
                              for e in it["episodes"]]
             v["intro_count"] = sum(1 for e in it["episodes"] if (res.get(e["path"]) or {}).get("start") is not None)
     if full:
+        v["broken"] = it.get("broken", [])
         v["candidates"] = m.get("candidates") or []
         v["log"] = m.get("log") or []
     return v
@@ -257,7 +261,7 @@ def do_write(item_id, replace):
     m = match_of(item_id)
     set_match(item_id, written_at=time.time(), error=None,
               log=([{"t": time.time(), "lines": out or ["Nothing to write: every file already exists"]}] + (m.get("log") or []))[:10])
-    note(f"{it['name']}: {len([x for x in out if x.startswith('Wrote')])} files written", item_id)
+    note(f"{it['name']}: {len([x for x in out if x.startswith(('Wrote', 'Replaced'))])} files written", item_id)
     rescan_item(item_id)
     if it["kind"] == "show" and setting("auto_intros"):
         queue_intros(get_item(item_id))

@@ -55,13 +55,20 @@ def fake_get(path, **params):
 downloads = []
 
 
-def fake_download(url, dest, replace, log_list):
-    if not replace and writer._exists_any_ext(dest):
-        return False
-    downloads.append((url, dest.name))
-    writer._atomic_write(dest, b"x" * 2000)
-    log_list.append(f"Wrote {dest.name}")
-    return True
+JPEG = b"\xff\xd8\xff\xe0" + b"x" * 2000
+
+
+class FakeResponse:
+    def __init__(self, url): self.url = url
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self):
+        downloads.append((self.url, self.url.rsplit("/", 1)[-1]))
+        return b"\x89PNG\r\n\x1a\n" + b"x" * 2000 if self.url.endswith(".png") else JPEG
+
+
+def fake_urlopen(req, timeout=None):
+    return FakeResponse(req.full_url)
 
 
 def setup_library():
@@ -79,7 +86,7 @@ def setup_library():
 def test_end_to_end():
     setup_library()
     main.tmdb.get = fake_get
-    writer.download = fake_download
+    writer.urllib.request.urlopen = fake_urlopen
     main.intros = None
     main.run_scan()
     items = main.index["items"]
@@ -98,10 +105,11 @@ def test_end_to_end():
     assert nfo.findtext("director") == "Michael Mann"
     for name in ("poster.jpg", "fanart.jpg", "clearlogo.png"):
         assert (d / name).exists(), name
-    got = dict((n, u) for u, n in downloads)
-    assert got["poster.jpg"].endswith("/p_en.jpg")      # English over a better-rated German poster
-    assert got["fanart.jpg"].endswith("/b_none.jpg")    # textless fanart preferred
-    assert got["clearlogo.png"].endswith("/l_en.png")   # only PNG logos
+    got = [u for u, _ in downloads]
+    assert any(u.endswith("/p_en.jpg") for u in got)       # English over a better-rated German poster
+    assert not any(u.endswith("/p_de.jpg") for u in got)
+    assert any(u.endswith("/b_none.jpg") for u in got)     # textless fanart preferred
+    assert any(u.endswith("/l_en.png") for u in got) and not any(u.endswith(".svg") for u in got)  # only PNG logos
     assert nfo.find("thumb[@aspect='clearlogo']").text.endswith("/l_en.png")
     assert main.index["items"][heat]["has"] == {"nfo": True, "poster": True, "fanart": True, "logo": True}
 
@@ -130,6 +138,28 @@ def test_end_to_end():
     assert list(hits) == [show] and hits[show][0].endswith("S01E02 - x WEBDL-1080p.mkv")
     assert heat in main.find("bluray heat")["hits"] and not main.find("bluray nothere")["hits"]
     assert heat in main.find("949")["hits"]  # by TMDB id
+
+    # Broken files: an XML "poster", an empty fanart and an empty episode thumb count as missing,
+    # show up in "broken", and get replaced by a normal (non-replace) write.
+    (d / "poster.jpg").write_text('<?xml version="1.0"?><episodedetails/>')
+    (d / "fanart.jpg").write_bytes(b"")
+    th = sd / "Season 01/Chucky - S01E01 - x WEBDL-1080p-thumb.jpg"
+    th.write_bytes(b"\0" * 4096)
+    e2 = sd / "Season 01/Chucky - S01E02 - x WEBDL-1080p.nfo"
+    e2.write_text("<episodedetails><showtitle>Batwoman</showtitle><season>1</season><episode>6</episode></episodedetails>")
+    main.rescan_item(heat)
+    main.rescan_item(show)
+    assert any("is for Batwoman" in b for b in main.index["items"][show]["broken"])
+    hv = main.index["items"][heat]
+    assert hv["has"]["poster"] is False and hv["has"]["fanart"] is False and len(hv["broken"]) == 2
+    assert "broken files" in main.missing(hv)
+    assert main.index["items"][show]["has"]["episode_thumbs"] == 1
+    main.do_write(heat, replace=False)
+    assert main.index["items"][heat]["broken"] == [] and main.index["items"][heat]["has"]["poster"]
+    assert any(l.startswith("Replaced broken poster.jpg") for l in main.store["matches"][heat]["log"][0]["lines"])
+    main.do_write(show, replace=False)
+    assert ET.parse(e2).getroot().findtext("showtitle") == "Chucky"
+    assert main.index["items"][show]["broken"] == [] and main.index["items"][show]["has"]["episode_thumbs"] == 2
 
     # Nothing temporary left behind.
     assert not list(tmp.rglob("*.curator-tmp"))

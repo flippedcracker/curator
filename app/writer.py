@@ -19,6 +19,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .library import is_image, nfo_ok
 from .tmdb import image_url, pick_image
 
 log = logging.getLogger("uvicorn.error")
@@ -44,7 +45,13 @@ def _atomic_write(dest: Path, data: bytes):
 
 
 def _exists_any_ext(dest: Path) -> bool:
-    return any(dest.with_suffix(x).exists() for x in EXISTING_IMAGE_EXTS)
+    """A real image is already there under this name (any extension). Broken files don't count."""
+    return any(dest.with_suffix(x).exists() and is_image(dest.with_suffix(x)) for x in EXISTING_IMAGE_EXTS)
+
+
+def is_image_bytes(b: bytes) -> bool:
+    return (b[:3] == b"\xff\xd8\xff" or b[:8] == b"\x89PNG\r\n\x1a\n"
+            or (b[:4] == b"RIFF" and b[8:12] == b"WEBP") or b[:4] == b"GIF8")
 
 
 def download(url: str, dest: Path, replace: bool, log_list: list) -> bool:
@@ -66,18 +73,22 @@ def download(url: str, dest: Path, replace: bool, log_list: list) -> bool:
     if len(data) < 1000:
         log_list.append(f"Skipped {dest.name}: the download was empty")
         return False
-    if replace:  # don't leave poster.png beside a new poster.jpg
-        for x in EXISTING_IMAGE_EXTS:
-            other = dest.with_suffix(x)
-            if other != dest and other.exists():
-                other.unlink()
+    if not is_image_bytes(data):
+        log_list.append(f"Skipped {dest.name}: the download wasn't an image")
+        return False
+    fixed = dest.exists() and not is_image(dest)
+    for x in EXISTING_IMAGE_EXTS:  # don't leave poster.png (old, or broken) beside a new poster.jpg
+        other = dest.with_suffix(x)
+        if other != dest and other.exists() and (replace or not is_image(other)):
+            other.unlink()
+            fixed = fixed or not replace
     _atomic_write(dest, data)
-    log_list.append(f"Wrote {dest.name}")
+    log_list.append(f"{'Replaced broken' if fixed else 'Wrote'} {dest.name}")
     return True
 
 
 def write_xml(dest: Path, root: ET.Element, replace: bool, log_list: list) -> bool:
-    if dest.exists() and not replace:
+    if nfo_ok(dest) and not replace:
         return False
     ET.indent(root, "  ")
     body = ET.tostring(root, encoding="unicode")
@@ -314,7 +325,10 @@ def write_show(show_dir: Path, tv_root: Path, d: dict, seasons: dict, episodes: 
             continue
         video = tv_root / e["path"]
         ep_end = by_num.get(e["episode_end"]) if e.get("episode_end") else None
-        write_xml(video.with_suffix(".nfo"), episode_nfo(d, ep, ep_end), replace, out)
+        nfo = video.with_suffix(".nfo")
+        wrong = nfo_ok(nfo) and not e.get("has_nfo", True)   # the scan found it describes another episode
+        if write_xml(nfo, episode_nfo(d, ep, ep_end), replace or wrong, out) and wrong and not replace:
+            out[-1] = f"Replaced wrong {nfo.name}"
         if ep.get("still_path"):
             download(image_url(ep["still_path"]), video.with_name(f"{video.stem}-thumb.jpg"), replace, out)
     if missing:

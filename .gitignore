@@ -10,3 +10,4 @@ __pycache__/
 *.bak*
 .dev/
 scripts/test-server.env
+scripts/server.env

@@ -122,15 +122,75 @@ def nfo_ids(path: Path) -> dict:
     return out
 
 
+def is_image(p: Path) -> bool:
+    """True if the file really holds a JPEG, PNG, WebP or GIF. Libraries collect
+    empty files, files full of zeros, and text saved under image names."""
+    try:
+        with open(p, "rb") as f:
+            head = f.read(12)
+    except OSError:
+        return False
+    return (head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n"
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP") or head[:4] == b"GIF8")
+
+
+def _norm(t: str) -> str:
+    t = re.sub(r"\((?:19|20)\d{2}\)|\((?:US|UK|GB|AU|CA|NZ|IE)\)", " ", (t or "").lower())
+    t = re.sub(r"[^a-z0-9]+", " ", t.replace("&", " and ")).strip()
+    return re.sub(r"^(the|a|an) ", "", t)
+
+
+def episode_nfo_problem(p: Path, show_titles: set, season: int, episode: int):
+    """Why an episode .nfo describes some other episode, or None if it looks right."""
+    try:
+        root = ET.fromstring(p.read_text(errors="replace").lstrip("\ufeff \r\n"))
+    except (OSError, ET.ParseError):
+        return "isn't readable XML"
+    if root.tag != "episodedetails":
+        return f"is a <{root.tag}>, not an episode"
+    show = (root.findtext("showtitle") or "").strip()
+    if show and show_titles and _norm(show) not in show_titles:
+        return f"is for {show}"
+    try:
+        s, e = int(root.findtext("season") or -1), int(root.findtext("episode") or -1)
+    except ValueError:
+        return None
+    if s >= 0 and e >= 0 and (s, e) != (season, episode):
+        return f"is for S{s:02d}E{e:02d}"
+    return None
+
+
+def nfo_ok(p: Path) -> bool:
+    try:
+        return p.stat().st_size > 20
+    except OSError:
+        return False
+
+
 def images_in(d: Path) -> dict:
-    """lowercase stem -> file, for the images directly in a folder."""
-    return {e.stem.lower(): e for e in list_dir(d) if e.is_file() and e.suffix.lower() in IMAGE_EXTS}
+    """lowercase stem -> file, for the images directly in a folder.
+    When poster.jpg and poster.png both exist, a real image wins over a broken one."""
+    out = {}
+    for e in list_dir(d):
+        if e.is_file() and e.suffix.lower() in IMAGE_EXTS:
+            k = e.stem.lower()
+            if k not in out or (not is_image(out[k]) and is_image(e)):
+                out[k] = e
+    return out
 
 
-def first(images: dict, names):
+def first(images: dict, names, broken: list | None = None, root: Path | None = None):
+    """The first of names that is a real image. Broken ones are added to broken (as paths under root)."""
     for n in names:
-        if n.lower() in images:
-            return images[n.lower()]
+        f = images.get(n.lower())
+        if f is None:
+            continue
+        if is_image(f):
+            return f
+        if broken is not None:
+            b = f.relative_to(root).as_posix() if root else f.name
+            if b not in broken:
+                broken.append(b)
     return None
 
 
@@ -171,6 +231,10 @@ def scan_movies_in(start: Path, root: Path, recursive: bool = False) -> list:
                 title2, year = clean_title(v.stem)
                 title = title if YEAR_RE.search(f" {d.name} ") else (title2 or title)
             nfo = names.get(v.stem.lower() + ".nfo") or (names.get("movie.nfo") if own else None)
+            broken = []
+            if nfo and not nfo_ok(nfo):
+                broken.append(nfo.relative_to(root).as_posix())
+                nfo = None
             ids = ids_in(f"{d.name} {v.name}")
             if nfo:
                 ids = {**nfo_ids(nfo), **ids}
@@ -189,10 +253,11 @@ def scan_movies_in(start: Path, root: Path, recursive: bool = False) -> list:
                 "own_folder": own,
                 "has": {
                     "nfo": bool(nfo),
-                    "poster": bool(first(images, art["poster"])),
-                    "fanart": bool(first(images, art["fanart"])),
-                    "logo": bool(first(images, art["logo"])),
+                    "poster": bool(first(images, art["poster"], broken, root)),
+                    "fanart": bool(first(images, art["fanart"], broken, root)),
+                    "logo": bool(first(images, art["logo"], broken, root)),
                 },
+                "broken": broken,
             })
         if recursive and depth < 6:
             for e in entries:
@@ -252,8 +317,10 @@ def season_poster_names(n: int):
     return [f"season{n:02d}-poster", f"season{n}-poster"]
 
 
-def scan_episodes(show_dir: Path, tv_root: Path) -> list:
+def scan_episodes(show_dir: Path, tv_root: Path, broken: list | None = None, titles: set | None = None) -> list:
+    """titles: normalized names of the show; episode .nfo files naming another show count as broken."""
     eps = []
+    broken = [] if broken is None else broken
 
     def walk(d: Path, season_hint, depth):
         for e in list_dir(d):
@@ -267,11 +334,23 @@ def scan_episodes(show_dir: Path, tv_root: Path) -> list:
                 if not parsed:
                     continue
                 s, n, n2 = parsed
+                nfo = e.with_suffix(".nfo")
+                has_nfo = nfo_ok(nfo)
+                if not has_nfo and nfo.exists():
+                    broken.append(nfo.relative_to(tv_root).as_posix())
+                elif has_nfo:
+                    why = episode_nfo_problem(nfo, titles or set(), s, n)
+                    if why:
+                        has_nfo = False
+                        broken.append(nfo.relative_to(tv_root).as_posix() + f" ({why})")
+                thumbs = [t for t in (e.with_name(f"{e.stem}-thumb{x}") for x in (".jpg", ".png")) if t.exists()]
+                has_thumb = any(is_image(t) for t in thumbs)
+                if not has_thumb:
+                    broken.extend(t.relative_to(tv_root).as_posix() for t in thumbs)
                 eps.append({
                     "path": e.relative_to(tv_root).as_posix(),
                     "season": s, "episode": n, "episode_end": n2,
-                    "has_nfo": e.with_suffix(".nfo").exists(),
-                    "has_thumb": any(e.with_name(f"{e.stem}-thumb{x}").exists() for x in (".jpg", ".png")),
+                    "has_nfo": has_nfo, "has_thumb": has_thumb,
                 })
 
     walk(show_dir, None, 0)
@@ -301,12 +380,23 @@ def make_show(d: Path, root: Path) -> dict:
     parts = rel.split("/")
     title, year = clean_title(d.name)
     nfo = d / "tvshow.nfo"
+    broken = []
+    if nfo.exists() and not nfo_ok(nfo):
+        broken.append(nfo.relative_to(root).as_posix())
     ids = ids_in(d.name)
-    if nfo.exists():
+    if nfo_ok(nfo):
         ids = {**nfo_ids(nfo), **ids}
     images = images_in(d)
     art = show_art_names()
-    eps = scan_episodes(d, root)
+    titles = {_norm(d.name), _norm(title)}
+    if nfo_ok(nfo):
+        try:
+            t = ET.fromstring(nfo.read_text(errors="replace").lstrip("\ufeff \r\n"))
+            titles |= {_norm(t.findtext(k) or "") for k in ("title", "showtitle", "originaltitle")}
+        except (OSError, ET.ParseError):
+            pass
+    titles.discard("")
+    eps = scan_episodes(d, root, broken, titles)
     seasons = sorted({e["season"] for e in eps})
     return {
         "id": "show:" + rel,
@@ -320,14 +410,15 @@ def make_show(d: Path, root: Path) -> dict:
         "seasons": seasons,
         "episodes": eps,
         "has": {
-            "nfo": nfo.exists(),
-            "poster": bool(first(images, art["poster"])),
-            "fanart": bool(first(images, art["fanart"])),
-            "logo": bool(first(images, art["logo"])),
-            "season_posters": sum(1 for s in seasons if first(images, season_poster_names(s))),
+            "nfo": nfo_ok(nfo),
+            "poster": bool(first(images, art["poster"], broken, root)),
+            "fanart": bool(first(images, art["fanart"], broken, root)),
+            "logo": bool(first(images, art["logo"], broken, root)),
+            "season_posters": sum(1 for s in seasons if first(images, season_poster_names(s), broken, root)),
             "episode_nfos": sum(e["has_nfo"] for e in eps),
             "episode_thumbs": sum(e["has_thumb"] for e in eps),
         },
+        "broken": broken,
     }
 
 

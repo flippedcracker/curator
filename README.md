@@ -16,6 +16,10 @@ and serves those markers to other apps.
   Curator searches by title and year and accepts only clear winners. Anything
   in doubt is marked "Pick a match" and shows the candidates, and you can
   search TMDB by hand from the item's panel.
+- **Catch broken files.** An image only counts if it really is one: empty
+  files, files of zeros and text saved as `.jpg` are listed as broken. An
+  episode `.nfo` that names another show or episode counts as broken too.
+  "Write missing files" replaces broken files.
 - **Write** the files listed below. Existing files are kept unless you choose
   "Replace all files". Each file is written to a temporary name first and then
   renamed, so a half-written file never appears.
@@ -81,6 +85,18 @@ into your library.
 TMDB_API_KEY=… ./scripts/dev.sh          # with TMDB lookups
 .venv/bin/python tests/test_offline.py   # offline end-to-end test (stubbed TMDB)
 ```
+
+To test on real titles, copy them from the server first. NFOs and artwork
+come as they are, and videos become empty placeholders, so a show is a few
+MB. Add `--with-video` when you need real videos (intro detection):
+
+```sh
+# scripts/server.env (not committed): SERVER=sdg TV_ROOT=/mnt/user/television MOVIES_ROOT=/mnt/user/Movies
+./scripts/copy-from-server.sh "shows/Alias" "movies/Heat (1995)"
+TMDB_API_KEY=… ./scripts/dev.sh real    # uses .dev/real/{movies,tv}
+```
+
+Delete `.dev/real` to start again from fresh copies.
 
 Curator writes into the library folders, so in development point it at
 copies, never at the real shares.

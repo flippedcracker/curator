@@ -130,6 +130,7 @@
         <option value="logo">No clear logo</option>
         <option value="nfo">No .nfo</option>
         <option value="eps">Episodes without .nfo</option>
+        <option value="broken">Broken files</option>
         <option value="complete">Complete</option>
         <option value="error">Errors</option>
       </select>
@@ -232,6 +233,7 @@ function matches(i) {
     case "unmatched": return !i.match?.tmdb_id;
     case "poster": case "fanart": case "logo": case "nfo": return m.includes(f);
     case "eps": return m.includes("episode nfos");
+    case "broken": return i.broken_count > 0;
     case "complete": return m.length === 0;
     case "error": return !!i.match?.error;
   }
@@ -247,6 +249,7 @@ function filesCell(i) {
     s += `<br>` + badge(h.season_posters >= ns, `Seasons ${h.season_posters}/${ns}`, h.season_posters > 0)
        + badge(h.episode_nfos >= ne, `Episodes ${h.episode_nfos}/${ne}`, h.episode_nfos > 0);
   }
+  if (i.broken_count) s += ` <span class="b no" title="Files that exist but aren't valid images or are empty">${i.broken_count} broken</span>`;
   return s;
 }
 function matchCell(i) {
@@ -375,6 +378,10 @@ async function openItem(id) {
           ${i.kind === "show" ? `<button id="dIntros">${i.intro_count ? "Detect intros again" : "Detect intros"}</button>` : ""}
           ${m ? `<button class="link" id="dUnmatch">Forget match</button>` : ""}</div>`;
   h += `<p class="sub" style="margin-top:8px">Missing: ${i.missing.length ? esc(i.missing.join(", ")) : "nothing"}</p>`;
+  if (i.broken?.length) {
+    h += `<p class="state-error" style="margin-bottom:4px">${i.broken.length} file(s) here aren't valid: empty, or not image data. “Write missing files” replaces them.</p>
+          <div class="log">${i.broken.map(b => esc(b.split("/").slice(-2).join("/"))).join("\n")}</div>`;
+  }
   if (i.log?.length) {
     h += `<div class="log">${i.log.map(l => `${new Date(l.t * 1000).toLocaleString()}\n  ${l.lines.map(esc).join("\n  ")}`).join("\n\n")}</div>`;
   }

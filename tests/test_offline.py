@@ -195,9 +195,29 @@ def test_parsing():
     assert library.ids_in("Heat (1995) {tmdb-949}") == {"tmdb": "949"}
     assert library.parse_episode("Show - S02E03E04 - x.mkv") == (2, 3, 4)
     assert library.parse_episode("show.1x02.mkv") == (1, 2, None)
+    assert library.parse_episode("The.A-Team.1x01-02.Mexican.Slayride.SD.TV.mkv") == (1, 1, 2)
+    assert library.parse_episode("Show - S03E17-18 - justice.mkv") == (3, 17, 18)
+
+
+def test_multi_episode_nfos():
+    d = tmp / "nfos"
+    d.mkdir(exist_ok=True)
+    titles = {library._norm("A Million Little Things")}
+    two = ("<episodedetails><showtitle>A Million Little Things</showtitle><season>3</season><episode>{}</episode></episodedetails>\n")
+    f = d / "concat.nfo"   # Kodi / tinyMediaManager: blocks one after another
+    f.write_text('<?xml version="1.0"?>\n<!--x-->\n' + two.format(17) + two.format(18) + "https://www.themoviedb.org/tv/1\n")
+    assert library.episode_nfo_problem(f, titles, 3, 17, 18) is None
+    g = d / "wrapped.nfo"  # <xbmcmultiepisode>
+    g.write_text("<xbmcmultiepisode>" + two.format(17) + two.format(18) + "</xbmcmultiepisode>")
+    assert library.episode_nfo_problem(g, titles, 3, 17, 18) is None
+    assert library.episode_nfo_problem(g, titles, 3, 20) == "is for S03E17"
+    assert library.episode_nfo_problem(g, {library._norm("Batwoman")}, 3, 17, 18) == "is for A Million Little Things"
+    (d / "bad.nfo").write_text("<episodedetails><title>x</episodedetails>")
+    assert library.episode_nfo_problem(d / "bad.nfo", titles, 1, 1) == "isn't readable XML"
 
 
 if __name__ == "__main__":
     test_parsing()
+    test_multi_episode_nfos()
     test_end_to_end()
     print("ok", tmp)

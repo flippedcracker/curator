@@ -28,7 +28,7 @@ EXTRA_DIRS = {
 EXTRA_SUFFIXES = ("-sample", ".sample", "-trailer", "-featurette", "-deleted",
                   "-behindthescenes", "-interview", "-scene", "-short", "-other")
 SEASON_DIR_RE = re.compile(r"^(?:season|series|staffel|saison)[\s._-]*(\d{1,3})\b|^s(\d{1,3})$|^(specials?)$", re.I)
-EPISODE_RE = re.compile(r"(?:^|[\s._\-\[])s(\d{1,3})[\s._-]?e(\d{1,4})(?:[\s._-]?e?(\d{1,4}))?|(?:^|[\s._\-\[])(\d{1,2})x(\d{2,3})\b", re.I)
+EPISODE_RE = re.compile(r"(?:^|[\s._\-\[])s(\d{1,3})[\s._-]?e(\d{1,4})(?:[\s._-]?e?(\d{1,4}))?|(?:^|[\s._\-\[])(\d{1,2})x(\d{2,3})(?:-(?:\d{1,2}x)?(\d{2,3}))?\b", re.I)
 YEAR_RE = re.compile(r"[\(\[\s._-]((?:19|20)\d{2})(?=[\)\]\s._-]|$)")
 ID_RES = {
     "tmdb": re.compile(r"[\[{(]tmdb(?:id)?[-=\s]?(\d+)[\]})]", re.I),
@@ -140,22 +140,43 @@ def _norm(t: str) -> str:
     return re.sub(r"^(the|a|an) ", "", t)
 
 
-def episode_nfo_problem(p: Path, show_titles: set, season: int, episode: int):
-    """Why an episode .nfo describes some other episode, or None if it looks right."""
+def episode_blocks(p: Path):
+    """The <episodedetails> elements in an episode .nfo, or None if it can't be read.
+    Multi-episode files hold several: either one after another (Kodi's way) or
+    inside <xbmcmultiepisode>."""
     try:
-        root = ET.fromstring(p.read_text(errors="replace").lstrip("\ufeff \r\n"))
-    except (OSError, ET.ParseError):
-        return "isn't readable XML"
-    if root.tag != "episodedetails":
-        return f"is a <{root.tag}>, not an episode"
-    show = (root.findtext("showtitle") or "").strip()
-    if show and show_titles and _norm(show) not in show_titles:
-        return f"is for {show}"
-    try:
-        s, e = int(root.findtext("season") or -1), int(root.findtext("episode") or -1)
-    except ValueError:
+        raw = p.read_text(errors="replace")
+    except OSError:
         return None
-    if s >= 0 and e >= 0 and (s, e) != (season, episode):
+    raw = re.sub(r"<\?xml[^>]*\?>", "", raw.lstrip("\ufeff"))
+    if ">" in raw:   # Kodi allows a URL after the XML
+        raw = raw[: raw.rfind(">") + 1]
+    try:
+        root = ET.fromstring(f"<nfo>{raw}</nfo>")
+    except ET.ParseError:
+        return None
+    return list(root.iter("episodedetails"))
+
+
+def episode_nfo_problem(p: Path, show_titles: set, season: int, episode: int, episode_end=None):
+    """Why an episode .nfo describes some other episode, or None if it looks right."""
+    blocks = episode_blocks(p)
+    if blocks is None:
+        return "isn't readable XML"
+    if not blocks:
+        return "has no <episodedetails>"
+    wanted = set(range(episode, (episode_end or episode) + 1))
+    shows = {(b.findtext("showtitle") or "").strip() for b in blocks} - {""}
+    if shows and show_titles and not any(_norm(x) in show_titles for x in shows):
+        return f"is for {sorted(shows)[0]}"
+    numbers = set()
+    for b in blocks:
+        try:
+            numbers.add((int(b.findtext("season") or -1), int(b.findtext("episode") or -1)))
+        except ValueError:
+            return None
+    if all(s >= 0 and e >= 0 for s, e in numbers) and not any(s == season and e in wanted for s, e in numbers):
+        s, e = sorted(numbers)[0]
         return f"is for S{s:02d}E{e:02d}"
     return None
 
@@ -292,7 +313,7 @@ def parse_episode(name: str):
     if m.group(1) is not None:
         s, e, e2 = int(m.group(1)), int(m.group(2)), m.group(3)
     else:
-        s, e, e2 = int(m.group(4)), int(m.group(5)), None
+        s, e, e2 = int(m.group(4)), int(m.group(5)), m.group(6)
     return s, e, (int(e2) if e2 and int(e2) > e else None)
 
 
@@ -339,7 +360,7 @@ def scan_episodes(show_dir: Path, tv_root: Path, broken: list | None = None, tit
                 if not has_nfo and nfo.exists():
                     broken.append(nfo.relative_to(tv_root).as_posix())
                 elif has_nfo:
-                    why = episode_nfo_problem(nfo, titles or set(), s, n)
+                    why = episode_nfo_problem(nfo, titles or set(), s, n, n2)
                     if why:
                         has_nfo = False
                         broken.append(nfo.relative_to(tv_root).as_posix() + f" ({why})")

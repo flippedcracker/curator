@@ -117,14 +117,17 @@ def put_image(url: str, folder: Path, names: list, default: str, replace: bool, 
     return True
 
 
-def write_xml(dest: Path, root: ET.Element, replace: bool, log_list: list) -> bool:
+def write_xml(dest: Path, root, replace: bool, log_list: list) -> bool:
+    """root: one element, or a list of them written one after another (Kodi's multi-episode .nfo)."""
     if nfo_ok(dest) and not replace:
         return False
-    ET.indent(root, "  ")
-    body = ET.tostring(root, encoding="unicode")
+    parts = []
+    for el in (root if isinstance(root, list) else [root]):
+        ET.indent(el, "  ")
+        parts.append(ET.tostring(el, encoding="unicode"))
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     text = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-            f"<!--created on {stamp} by Curator-->\n{body}\n")
+            f"<!--created on {stamp} by Curator-->\n" + "\n".join(parts) + "\n")
     _atomic_write(dest, text.encode("utf-8"))
     log_list.append(f"Wrote {dest.name}")
     return True
@@ -301,12 +304,9 @@ def tvshow_nfo(d: dict, lang: str) -> ET.Element:
     return root
 
 
-def episode_nfo(show: dict, ep: dict, ep_end: dict | None) -> ET.Element:
+def episode_nfo(show: dict, ep: dict) -> ET.Element:
     root = ET.Element("episodedetails")
-    title = ep.get("name")
-    if ep_end:
-        title = f"{title} / {ep_end.get('name')}"
-    sub(root, "title", title)
+    sub(root, "title", ep.get("name"))
     sub(root, "showtitle", show.get("name"))
     sub(root, "season", ep.get("season_number"))
     sub(root, "episode", ep.get("episode_number"))
@@ -351,10 +351,12 @@ def write_show(show_dir: Path, tv_root: Path, d: dict, seasons: dict, episodes: 
             missing += 1
             continue
         video = tv_root / e["path"]
-        ep_end = by_num.get(e["episode_end"]) if e.get("episode_end") else None
+        # A file holding several episodes (S01E01-02) gets one <episodedetails> per episode.
+        last = e.get("episode_end") or e["episode"]
+        blocks = [episode_nfo(d, by_num[n]) for n in range(e["episode"], last + 1) if n in by_num]
         nfo = video.with_suffix(".nfo")
         wrong = nfo_ok(nfo) and not e.get("has_nfo", True)   # the scan found it describes another episode
-        if write_xml(nfo, episode_nfo(d, ep, ep_end), replace or wrong, out) and wrong and not replace:
+        if write_xml(nfo, blocks if len(blocks) > 1 else blocks[0], replace or wrong, out) and wrong and not replace:
             out[-1] = f"Replaced wrong {nfo.name}"
         if ep.get("still_path"):
             put_image(image_url(ep["still_path"]), video.parent, [f"{video.stem}-thumb"], f"{video.stem}-thumb", replace, out)

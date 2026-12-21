@@ -1,0 +1,86 @@
+# Curator
+
+A web-based media manager, in the spirit of tinyMediaManager. Curator scans
+your movie and TV folders and matches each title against TMDB. It writes
+Kodi-style `.nfo` files and artwork next to your media, which Kodi, Jellyfin,
+Emby, Plex's local-media agent and BackScore all read. It also finds TV intros
+and serves those markers to other apps.
+
+## What it does (first version)
+
+- **Scan** the movie and TV folders. Category folders such as `movies-kids` or
+  `shows-horror` appear as categories. Each title is marked with what it is
+  missing: `.nfo`, poster, fanart, clear logo, season posters and episode `.nfo`s.
+- **Match** against TMDB. Ids already in a folder name (`{tmdb-949}`,
+  `[imdbid-tt0113277]`) or in an existing `.nfo` are used first. Otherwise
+  Curator searches by title and year and accepts only clear winners. Anything
+  in doubt is marked "Pick a match" and shows the candidates, and you can
+  search TMDB by hand from the item's panel.
+- **Write** the files listed below. Existing files are kept unless you choose
+  "Replace all files". Each file is written to a temporary name first and then
+  renamed, so a half-written file never appears.
+- **Find intros** in TV episodes, using chapter markers or by comparing audio
+  fingerprints across a season. This is BackScore's detector. Results are kept
+  in `/data/markers.json` and served by the marker API.
+
+| Item | Files |
+|---|---|
+| Movie in its own folder | `<file>.nfo`, `poster.jpg`, `fanart.jpg`, `clearlogo.png` |
+| Movies sharing a folder | `<file>.nfo`, `<file>-poster.jpg`, `<file>-fanart.jpg`, `<file>-clearlogo.png` |
+| Show folder | `tvshow.nfo`, `poster.jpg`, `fanart.jpg`, `clearlogo.png`, `season01-poster.jpg`…, `season-specials-poster.jpg` |
+| Episode | `<file>.nfo`, `<file>-thumb.jpg` |
+
+Posters and logos come in the metadata language first, then English. Fanart
+comes textless first.
+
+Not in this version: recap and credits markers, renaming files, editing
+metadata by hand, and sending markers to Jellyfin.
+
+## Marker API
+
+BackScore and other apps can read markers with the key shown in Settings,
+sent as an `X-Api-Key` header (or `?api_key=`). No sign-in is needed.
+
+- `GET /api/markers?path=shows/Chucky/Season 01/Chucky - S01E01 - ….mkv`
+  returns `{"intro": {"start": 31.2, "end": 92.4, "source": "detected"}, "recap": null, "credits": null, …}`
+- `GET /api/markers/all` returns `{"markers": {"<path>": {"start", "end", "source"}, …}}`
+
+Paths are relative to the TV folder. Mount the same host folder in both
+apps (e.g. `/mnt/user/television`) so the paths match BackScore's.
+
+**Jellyfin** has no supported way to import markers from outside. Its media
+segments come from server plugins (segment providers), so Jellyfin support
+needs a small provider plugin that reads this API. **Plex** can't import
+markers at all and does its own intro detection.
+
+## Running it
+
+Unraid: use `unraid/curator.xml`. The Movies and TV folders are mounted
+read-write. Set `PUID`/`PGID` (99/100 on Unraid) so new files get the usual
+owner. Get a TMDB key at https://www.themoviedb.org/settings/api and either
+set `TMDB_API_KEY` or enter it in Settings.
+
+| Variable | Default | |
+|---|---|---|
+| `MOVIES_DIR` / `TV_DIR` | `/movies` / `/tv` | Library folders |
+| `DATA_DIR` | `/data` | Settings, matches, markers, users. Back it up. |
+| `CACHE_DIR` | `/cache` | Library index, TMDB responses, thumbnails. Safe to delete. |
+| `TMDB_API_KEY` | | Used when no key is saved in Settings |
+| `PUID` / `PGID` | | Owner of the files Curator writes |
+| `AUTH_MODE` | `off` | `authelia` puts every page behind an Authelia sign-in |
+| `AUTHELIA_URL`, `AUTHELIA_PORTAL_URL`, `APP_URL` | | Direct Authelia sign-in, as in BackScore |
+| `AUTH_ALLOWED_GROUPS` | | Only these Authelia groups may sign in |
+
+Turn sign-in on whenever Curator can be reached by anyone but you: it writes
+into your library.
+
+## Development
+
+```sh
+./scripts/dev.sh                         # sample library in .dev/, http://localhost:8080
+TMDB_API_KEY=… ./scripts/dev.sh          # with TMDB lookups
+.venv/bin/python tests/test_offline.py   # offline end-to-end test (stubbed TMDB)
+```
+
+Curator writes into the library folders, so in development point it at
+copies, never at the real shares.

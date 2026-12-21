@@ -1,0 +1,145 @@
+"""Offline end-to-end test: scan a fake library, match against a stubbed TMDB, write files.
+
+    .venv/bin/python -m pytest tests  (or: .venv/bin/python tests/test_offline.py)
+"""
+
+import os
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+tmp = Path(tempfile.mkdtemp(prefix="curator-test-"))
+os.environ.update(MOVIES_DIR=str(tmp / "movies"), TV_DIR=str(tmp / "tv"),
+                  DATA_DIR=str(tmp / "data"), CACHE_DIR=str(tmp / "cache"), TMDB_API_KEY="test")
+
+from app import main, writer, library  # noqa: E402
+
+IMAGES = {"posters": [{"file_path": "/p_de.jpg", "iso_639_1": "de", "vote_average": 9},
+                      {"file_path": "/p_en.jpg", "iso_639_1": "en", "vote_average": 5}],
+          "backdrops": [{"file_path": "/b_en.jpg", "iso_639_1": "en", "vote_average": 9},
+                        {"file_path": "/b_none.jpg", "iso_639_1": None, "vote_average": 4}],
+          "logos": [{"file_path": "/l_en.svg", "iso_639_1": "en", "vote_average": 9},
+                    {"file_path": "/l_en.png", "iso_639_1": "en", "vote_average": 5}]}
+FAKE = {
+    "/search/movie": {"results": [
+        {"id": 949, "title": "Heat", "original_title": "Heat", "release_date": "1995-12-15", "popularity": 30, "poster_path": "/x.jpg"},
+        {"id": 1111, "title": "Heat", "original_title": "Heat", "release_date": "1986-07-04", "popularity": 3},
+    ]},
+    "/movie/949": {"id": 949, "title": "Heat", "original_title": "Heat", "release_date": "1995-12-15", "runtime": 170,
+                   "overview": "Obsessive master thief...", "vote_average": 7.9, "vote_count": 7000, "imdb_id": "tt0113277",
+                   "genres": [{"name": "Crime"}], "images": IMAGES,
+                   "credits": {"cast": [{"id": 1, "name": "Al Pacino", "character": "Vincent Hanna"}],
+                               "crew": [{"name": "Michael Mann", "job": "Director"}]},
+                   "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": "R"}]}]}},
+    "/search/tv": {"results": [{"id": 1399, "name": "Chucky", "original_name": "Chucky", "first_air_date": "2021-10-12", "popularity": 20}]},
+    "/tv/1399": {"id": 1399, "name": "Chucky", "first_air_date": "2021-10-12", "overview": "Killer doll.", "images": IMAGES,
+                 "seasons": [{"season_number": 1, "name": "Season 1", "poster_path": "/s1.jpg"}],
+                 "external_ids": {"imdb_id": "tt8388390", "tvdb_id": 385548}, "aggregate_credits": {"cast": []}},
+    "/tv/1399/season/1": {"poster_path": "/s1.jpg", "images": {"posters": []}, "episodes": [
+        {"episode_number": 1, "season_number": 1, "name": "Death by Misadventure", "id": 5, "still_path": "/e1.jpg", "air_date": "2021-10-12"},
+        {"episode_number": 2, "season_number": 1, "name": "Give Me Something Good to Eat", "id": 6, "still_path": "/e2.jpg"},
+    ]},
+}
+
+
+def fake_get(path, **params):
+    if path not in FAKE:
+        raise main.TMDBError("Not found on TMDB.")
+    return FAKE[path]
+
+
+downloads = []
+
+
+def fake_download(url, dest, replace, log_list):
+    if not replace and writer._exists_any_ext(dest):
+        return False
+    downloads.append((url, dest.name))
+    writer._atomic_write(dest, b"x" * 2000)
+    log_list.append(f"Wrote {dest.name}")
+    return True
+
+
+def setup_library():
+    for f in ["movies/Heat (1995)/Heat (1995) Bluray-1080p.mkv", "movies/Shared/Alien (1979).mkv",
+              "movies/Shared/Aliens (1986).mkv"]:
+        p = tmp / "movies" / f
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    for e in (1, 2, 3):
+        p = tmp / "tv/shows-horror/Chucky/Season 01" / f"Chucky - S01E0{e} - x WEBDL-1080p.mkv"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+
+
+def test_end_to_end():
+    setup_library()
+    main.tmdb.get = fake_get
+    writer.download = fake_download
+    main.intros = None
+    main.run_scan()
+    items = main.index["items"]
+    heat = "movie:movies/Heat (1995)/Heat (1995) Bluray-1080p.mkv"
+    assert heat in items and items[heat]["own_folder"]
+    assert not items["movie:movies/Shared/Alien (1979).mkv"]["own_folder"]
+
+    # Two "Heat" results, but the year settles it.
+    main.do_write(heat, replace=False)
+    m = main.store["matches"][heat]
+    assert m["tmdb_id"] == 949 and m["state"] == "matched", m
+    d = tmp / "movies/movies/Heat (1995)"
+    nfo = ET.parse(d / "Heat (1995) Bluray-1080p.nfo").getroot()
+    assert nfo.tag == "movie" and nfo.findtext("title") == "Heat" and nfo.findtext("mpaa") == "R"
+    assert nfo.find("uniqueid[@type='imdb']").text == "tt0113277"
+    assert nfo.findtext("director") == "Michael Mann"
+    for name in ("poster.jpg", "fanart.jpg", "clearlogo.png"):
+        assert (d / name).exists(), name
+    got = dict((n, u) for u, n in downloads)
+    assert got["poster.jpg"].endswith("/p_en.jpg")      # English over a better-rated German poster
+    assert got["fanart.jpg"].endswith("/b_none.jpg")    # textless fanart preferred
+    assert got["clearlogo.png"].endswith("/l_en.png")   # only PNG logos
+    assert nfo.find("thumb[@aspect='clearlogo']").text.endswith("/l_en.png")
+    assert main.index["items"][heat]["has"] == {"nfo": True, "poster": True, "fanart": True, "logo": True}
+
+    # Second run without replace writes nothing new.
+    n = len(downloads)
+    main.do_write(heat, replace=False)
+    assert len(downloads) == n
+    assert "Nothing to write" in main.store["matches"][heat]["log"][0]["lines"][0]
+
+    # TV: show files, season poster, episode NFOs and thumbs; episode 3 isn't on TMDB.
+    show = "show:shows-horror/Chucky"
+    main.do_write(show, replace=False)
+    sd = tmp / "tv/shows-horror/Chucky"
+    assert ET.parse(sd / "tvshow.nfo").getroot().find("uniqueid[@type='tvdb']").text == "385548"
+    assert (sd / "season01-poster.jpg").exists()
+    e1 = sd / "Season 01/Chucky - S01E01 - x WEBDL-1080p.nfo"
+    assert ET.parse(e1).getroot().findtext("title") == "Death by Misadventure"
+    assert (sd / "Season 01/Chucky - S01E02 - x WEBDL-1080p-thumb.jpg").exists()
+    assert not (sd / "Season 01/Chucky - S01E03 - x WEBDL-1080p.nfo").exists()
+    h = main.index["items"][show]["has"]
+    assert h["season_posters"] == 1 and h["episode_nfos"] == 2 and h["episode_thumbs"] == 2
+    assert "1 episode(s) weren't found" in main.store["matches"][show]["log"][0]["lines"][-1]
+
+    # Nothing temporary left behind.
+    assert not list(tmp.rglob("*.curator-tmp"))
+
+
+def test_parsing():
+    assert library.clean_title("Abyss, The (1989)") == ("The Abyss", 1989)
+    assert library.clean_title("Blade.Runner.2049.2017.2160p.UHD.BluRay.x265") == ("Blade Runner 2049", 2017)
+    assert library.clean_title("1917 (2019)") == ("1917", 2019)
+    assert library.clean_title("The Office (US)") == ("The Office", None)
+    assert library.ids_in("Heat (1995) {tmdb-949}") == {"tmdb": "949"}
+    assert library.parse_episode("Show - S02E03E04 - x.mkv") == (2, 3, 4)
+    assert library.parse_episode("show.1x02.mkv") == (1, 2, None)
+
+
+if __name__ == "__main__":
+    test_parsing()
+    test_end_to_end()
+    print("ok", tmp)

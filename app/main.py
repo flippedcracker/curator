@@ -1,0 +1,542 @@
+"""Curator: a web-based media manager. Matches movies and TV shows against TMDB,
+writes Kodi-style .nfo files and artwork next to them, and finds TV intros."""
+
+import hashlib
+import json
+import logging
+import os
+import queue
+import secrets
+import threading
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from PIL import Image, ImageOps
+from pydantic import BaseModel
+
+from . import auth, library, writer
+from .intros import IntroFinder
+from .tmdb import TMDB, TMDBError
+
+log = logging.getLogger("uvicorn.error")
+
+MOVIES_DIR = Path(os.environ.get("MOVIES_DIR", "/movies")).resolve()
+TV_DIR = Path(os.environ.get("TV_DIR", "/tv")).resolve()
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/cache"))
+STATIC = Path(__file__).parent / "static"
+STATE_FILE = DATA_DIR / "curator.json"
+INDEX_FILE = CACHE_DIR / "library.json"
+THUMB_CACHE = CACHE_DIR / "thumbs"
+
+DEFAULT_SETTINGS = {
+    "tmdb_key": "",
+    "language": "en-US",
+    "marker_api_key": "",
+    "auto_intros": True,   # look for intros after writing a show's files
+}
+
+lock = threading.RLock()
+store = {"settings": dict(DEFAULT_SETTINGS), "matches": {}}   # saved to STATE_FILE
+index = {"items": {}, "scanned_at": 0, "scanning": False}     # saved to INDEX_FILE
+jobs = queue.Queue()
+job_state = {"queued": {}, "current": None, "done": 0}        # id -> action
+activity = deque(maxlen=300)                                 # recent log lines for the page
+
+
+def setting(k):
+    v = store["settings"].get(k)
+    if k == "tmdb_key" and not v:
+        return os.environ.get("TMDB_API_KEY", "")
+    return v
+
+
+tmdb = TMDB(lambda: setting("tmdb_key"), lambda: setting("language") or "en-US", CACHE_DIR / "tmdb")
+intros = None
+
+
+# ------------------------------------------------------------------ persistence
+def save_store():
+    with lock:
+        data = json.dumps(store, indent=1)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(data)
+    tmp.replace(STATE_FILE)
+
+
+def save_index():
+    with lock:
+        data = json.dumps({"items": index["items"], "scanned_at": index["scanned_at"]})
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = INDEX_FILE.with_suffix(".tmp")
+    tmp.write_text(data)
+    tmp.replace(INDEX_FILE)
+
+
+def note(msg: str, item_id: str | None = None):
+    activity.appendleft({"t": time.time(), "msg": msg, "id": item_id})
+    log.info("%s", msg)
+
+
+# ------------------------------------------------------------------ scanning
+def run_scan():
+    with lock:
+        if index["scanning"]:
+            return
+        index["scanning"] = True
+    try:
+        t0 = time.time()
+        items = {}
+        if MOVIES_DIR.is_dir():
+            for it in library.scan_movies(MOVIES_DIR):
+                items[it["id"]] = it
+        if TV_DIR.is_dir():
+            for it in library.scan_tv(TV_DIR):
+                items[it["id"]] = it
+        with lock:
+            index["items"] = items
+            index["scanned_at"] = time.time()
+        save_index()
+        m = sum(i["kind"] == "movie" for i in items.values())
+        note(f"Library scan: {m} movies, {len(items) - m} shows ({time.time() - t0:.0f}s)")
+    except Exception:
+        log.exception("Library scan failed")
+        note("Library scan failed; see the container log")
+    finally:
+        index["scanning"] = False
+
+
+def rescan_item(item_id: str):
+    with lock:
+        it = index["items"].get(item_id)
+    if not it:
+        return
+    if it["kind"] == "show":
+        new = library.make_show(TV_DIR / it["file"], TV_DIR)
+    else:
+        f = MOVIES_DIR / it["file"]
+        new = next((x for x in library.scan_movies_in(f.parent, MOVIES_DIR) if x["id"] == item_id), None)
+    if new:
+        with lock:
+            index["items"][item_id] = new
+        save_index()
+
+
+# ------------------------------------------------------------------ item views
+def match_of(item_id):
+    return store["matches"].get(item_id) or {}
+
+
+def missing(it) -> list:
+    h = it["has"]
+    out = [k for k in ("nfo", "poster", "fanart", "logo") if not h.get(k)]
+    if it["kind"] == "show":
+        if h.get("season_posters", 0) < len(it["seasons"]):
+            out.append("season posters")
+        if h.get("episode_nfos", 0) < len(it["episodes"]):
+            out.append("episode nfos")
+    return out
+
+
+def view(it, full=False):
+    m = match_of(it["id"])
+    v = {k: it[k] for k in ("id", "kind", "category", "name", "file", "guess_title", "guess_year", "ids", "has")}
+    v["missing"] = missing(it)
+    v["match"] = {k: m.get(k) for k in ("tmdb_id", "title", "year", "state", "error", "written_at")} if m else None
+    v["queued"] = job_state["queued"].get(it["id"])
+    if job_state["current"] and job_state["current"][1] == it["id"]:
+        v["queued"] = "working"
+    if it["kind"] == "show":
+        v["seasons"] = it["seasons"]
+        v["episode_count"] = len(it["episodes"])
+        if full:
+            res = intros.results if intros else {}
+            v["episodes"] = [{**e, "intro": res.get(e["path"]), "intro_pending": bool(intros and intros.is_pending(e["path"]))}
+                             for e in it["episodes"]]
+            v["intro_count"] = sum(1 for e in it["episodes"] if (res.get(e["path"]) or {}).get("start") is not None)
+    if full:
+        v["candidates"] = m.get("candidates") or []
+        v["log"] = m.get("log") or []
+    return v
+
+
+def get_item(item_id):
+    with lock:
+        it = index["items"].get(item_id)
+    if not it:
+        raise HTTPException(404, "Not in the library (try a rescan)")
+    return it
+
+
+# ------------------------------------------------------------------ jobs
+def enqueue(action: str, item_id: str, **opts):
+    with lock:
+        if item_id in job_state["queued"]:
+            return False
+        job_state["queued"][item_id] = action
+    jobs.put((action, item_id, opts))
+    return True
+
+
+def worker():
+    while True:
+        action, item_id, opts = jobs.get()
+        with lock:
+            job_state["queued"].pop(item_id, None)
+            job_state["current"] = (action, item_id)
+        try:
+            if action == "match":
+                ensure_match(item_id, force=opts.get("force", False))
+            elif action == "write":
+                do_write(item_id, opts.get("replace", False))
+        except TMDBError as e:
+            set_match(item_id, error=str(e))
+            note(f"{item_id.split(':', 1)[1]}: {e}", item_id)
+        except Exception as e:
+            log.exception("Job %s %s failed", action, item_id)
+            set_match(item_id, error=f"Failed: {e}")
+            note(f"{item_id.split(':', 1)[1]}: failed ({e})", item_id)
+        finally:
+            with lock:
+                job_state["current"] = None
+                job_state["done"] += 1
+            save_store()
+
+
+def set_match(item_id, **fields):
+    with lock:
+        m = store["matches"].setdefault(item_id, {})
+        m.update(fields)
+        return m
+
+
+def ensure_match(item_id, force=False):
+    """Make sure the item has a TMDB id. Returns it, or None if a person has to pick."""
+    it = get_item(item_id)
+    m = match_of(item_id)
+    if m.get("tmdb_id") and not force:
+        return m["tmdb_id"]
+    kind = "movie" if it["kind"] == "movie" else "tv"
+    tid, cands, sure = tmdb.match(kind, it["guess_title"], it["guess_year"], it["ids"])
+    if tid:
+        d = tmdb.details(kind, tid)
+        title = d.get("title") or d.get("name")
+        date = d.get("release_date") or d.get("first_air_date") or ""
+        set_match(item_id, tmdb_id=tid, title=title, year=int(date[:4]) if date[:4].isdigit() else None,
+                  state="matched", candidates=cands, error=None)
+        return tid
+    set_match(item_id, tmdb_id=None, state="review", candidates=cands,
+              error=None if cands else "Nothing found on TMDB: search for it by hand.")
+    note(f"{it['name']}: needs a person to pick the right match", item_id)
+    return None
+
+
+def do_write(item_id, replace):
+    it = get_item(item_id)
+    tid = ensure_match(item_id)
+    if not tid:
+        return
+    lang = (setting("language") or "en-US").split("-")[0]
+    if it["kind"] == "movie":
+        d = tmdb.details("movie", tid)
+        out = writer.write_movie(MOVIES_DIR / it["file"], it["own_folder"], d, lang, replace)
+    else:
+        d = tmdb.details("tv", tid)
+        seasons = {}
+        for n in it["seasons"]:
+            try:
+                seasons[n] = tmdb.season(tid, n)
+            except TMDBError as e:
+                note(f"{it['name']} season {n}: {e}", item_id)
+        out = writer.write_show(TV_DIR / it["file"], TV_DIR, d, seasons, it["episodes"], lang, replace)
+    m = match_of(item_id)
+    set_match(item_id, written_at=time.time(), error=None,
+              log=([{"t": time.time(), "lines": out or ["Nothing to write: every file already exists"]}] + (m.get("log") or []))[:10])
+    note(f"{it['name']}: {len([x for x in out if x.startswith('Wrote')])} files written", item_id)
+    rescan_item(item_id)
+    if it["kind"] == "show" and setting("auto_intros"):
+        queue_intros(get_item(item_id))
+
+
+def queue_intros(it, force=False):
+    if not intros:
+        return 0
+    by_season = {}
+    for e in it["episodes"]:
+        if e["season"] > 0:
+            by_season.setdefault(e["season"], []).append(e["path"])
+    if force:
+        for paths in by_season.values():
+            for p in paths:
+                intros.results.pop(p, None)
+    for paths in by_season.values():
+        if len(paths) >= 2:
+            intros.queue_season(paths)
+    return len(by_season)
+
+
+# ------------------------------------------------------------------ app
+@asynccontextmanager
+async def lifespan(_app):
+    global intros
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        saved = json.loads(STATE_FILE.read_text())
+        store["settings"].update(saved.get("settings", {}))
+        store["matches"] = saved.get("matches", {})
+    except (OSError, ValueError):
+        pass
+    if not store["settings"].get("marker_api_key"):
+        store["settings"]["marker_api_key"] = secrets.token_urlsafe(24)
+        save_store()
+    auth.init()
+    intros = IntroFinder(DATA_DIR / "markers.json", lambda p: TV_DIR / p)
+    try:
+        saved = json.loads(INDEX_FILE.read_text())
+        index["items"], index["scanned_at"] = saved["items"], saved["scanned_at"]
+    except (OSError, ValueError, KeyError):
+        pass
+    threading.Thread(target=worker, daemon=True, name="jobs").start()
+    threading.Thread(target=run_scan, daemon=True, name="scan").start()
+    yield
+
+
+app = FastAPI(title="Curator", lifespan=lifespan)
+app.include_router(auth.router)
+OPEN_PATHS = {"/login", "/api/me", "/api/logout", "/manifest.webmanifest", "/favicon.svg"}
+
+
+def marker_key_ok(request: Request) -> bool:
+    key = request.headers.get("x-api-key") or request.query_params.get("api_key") or ""
+    want = store["settings"].get("marker_api_key") or ""
+    return bool(want) and secrets.compare_digest(key, want)
+
+
+@app.middleware("http")
+async def require_sign_in(request: Request, call_next):
+    path = request.url.path
+    if (not auth.enabled() or path in OPEN_PATHS or auth.current_user(request)
+            or (path.startswith("/api/markers") and marker_key_ok(request))):
+        return await call_next(request)
+    if path.startswith("/api/"):
+        return JSONResponse({"detail": "Not signed in"}, status_code=401)
+    return RedirectResponse(auth.login_url(path), 303)
+
+
+@app.get("/")
+def page():
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/favicon.svg")
+def favicon():
+    return FileResponse(STATIC / "favicon.svg", media_type="image/svg+xml")
+
+
+@app.get("/api/library")
+def get_library():
+    with lock:
+        items = [view(it) for it in index["items"].values()]
+    items.sort(key=lambda x: (x["kind"], x["category"].lower(), x["name"].lower()))
+    return {"items": items, "scanned_at": index["scanned_at"], "scanning": index["scanning"],
+            "has_key": bool(setting("tmdb_key")), "roots": {"movies": MOVIES_DIR.is_dir(), "tv": TV_DIR.is_dir()}}
+
+
+@app.get("/api/item")
+def item(id: str):
+    return view(get_item(id), full=True)
+
+
+@app.post("/api/scan")
+def scan():
+    threading.Thread(target=run_scan, daemon=True).start()
+    return {"ok": True}
+
+
+class Ids(BaseModel):
+    ids: list[str]
+    replace: bool = False
+    force: bool = False
+
+
+@app.post("/api/match")
+def match_many(body: Ids):
+    n = sum(enqueue("match", i, force=body.force) for i in body.ids if i in index["items"])
+    return {"queued": n}
+
+
+@app.post("/api/write")
+def write_many(body: Ids):
+    n = sum(enqueue("write", i, replace=body.replace) for i in body.ids if i in index["items"])
+    return {"queued": n}
+
+
+class Pick(BaseModel):
+    id: str
+    tmdb_id: int
+
+
+@app.post("/api/pick")
+def pick(body: Pick):
+    it = get_item(body.id)
+    kind = "movie" if it["kind"] == "movie" else "tv"
+    try:
+        d = tmdb.details(kind, body.tmdb_id)
+    except TMDBError as e:
+        raise HTTPException(400, str(e))
+    date = d.get("release_date") or d.get("first_air_date") or ""
+    set_match(body.id, tmdb_id=body.tmdb_id, title=d.get("title") or d.get("name"),
+              year=int(date[:4]) if date[:4].isdigit() else None, state="picked", error=None)
+    save_store()
+    return view(it, full=True)
+
+
+@app.post("/api/unmatch")
+def unmatch(body: Ids):
+    with lock:
+        for i in body.ids:
+            store["matches"].pop(i, None)
+    save_store()
+    return {"ok": True}
+
+
+@app.get("/api/search")
+def search(kind: str, q: str, year: int | None = None):
+    try:
+        res = tmdb.search("movie" if kind == "movie" else "tv", q, year)
+    except TMDBError as e:
+        raise HTTPException(400, str(e))
+    return {"results": res}
+
+
+@app.get("/api/jobs")
+def jobs_status():
+    with lock:
+        cur = job_state["current"]
+        return {"queued": len(job_state["queued"]), "current": cur[1] if cur else None,
+                "current_action": cur[0] if cur else None, "done": job_state["done"],
+                "intro_pending": len(intros.pending) if intros else 0,
+                "scanning": index["scanning"], "activity": list(activity)[:60]}
+
+
+@app.post("/api/intros")
+def detect_intros(body: Ids):
+    n = 0
+    for i in body.ids:
+        it = index["items"].get(i)
+        if it and it["kind"] == "show":
+            n += queue_intros(it, force=body.force)
+    return {"seasons": n}
+
+
+# ------------------------------------------------------------------ artwork
+@app.get("/api/art")
+def art(id: str, kind: str = "poster", w: int = 300):
+    it = get_item(id)
+    if kind not in ("poster", "fanart", "logo") and not (kind.startswith("season") and kind[6:].isdigit()):
+        raise HTTPException(400, "Unknown artwork")
+    if it["kind"] == "show":
+        src = library.show_art_path(TV_DIR, it, kind)
+    else:
+        src = library.movie_art_path(MOVIES_DIR, it, kind) if not kind.startswith("season") else None
+    if not src:
+        raise HTTPException(404, "No artwork")
+    w = max(80, min(w, 1280))
+    st = src.stat()
+    key = hashlib.sha1(f"{src}|{st.st_mtime_ns}|{st.st_size}|{w}".encode()).hexdigest()
+    fmt = "png" if kind == "logo" else "webp"
+    out = THUMB_CACHE / f"{key}.{fmt}"
+    if not out.exists():
+        THUMB_CACHE.mkdir(parents=True, exist_ok=True)
+        try:
+            with Image.open(src) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.width > w:
+                    im = im.resize((w, round(im.height * w / im.width)), Image.LANCZOS)
+                if fmt == "webp" and im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                tmp = out.with_suffix(".tmp")
+                im.save(tmp, "PNG" if fmt == "png" else "WEBP", quality=82)
+                tmp.replace(out)
+        except OSError:
+            return FileResponse(src)
+    return FileResponse(out, headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ------------------------------------------------------------------ settings
+class SettingsIn(BaseModel):
+    tmdb_key: str | None = None
+    language: str | None = None
+    auto_intros: bool | None = None
+    new_marker_key: bool = False
+
+
+def settings_view():
+    s = store["settings"]
+    key = setting("tmdb_key")
+    return {"tmdb_key_set": bool(key), "tmdb_key_hint": (key[:4] + "…" + key[-4:]) if len(key) > 10 else "",
+            "tmdb_key_from_env": not s.get("tmdb_key") and bool(os.environ.get("TMDB_API_KEY")),
+            "language": s.get("language"), "auto_intros": s.get("auto_intros"),
+            "marker_api_key": s.get("marker_api_key"),
+            "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR)}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return settings_view()
+
+
+@app.post("/api/settings")
+def post_settings(body: SettingsIn):
+    with lock:
+        s = store["settings"]
+        if body.tmdb_key is not None:
+            s["tmdb_key"] = body.tmdb_key.strip()
+        if body.language:
+            s["language"] = body.language.strip()
+        if body.auto_intros is not None:
+            s["auto_intros"] = body.auto_intros
+        if body.new_marker_key:
+            s["marker_api_key"] = secrets.token_urlsafe(24)
+    save_store()
+    if body.tmdb_key:
+        try:
+            tmdb.get("/configuration")
+        except TMDBError as e:
+            raise HTTPException(400, str(e))
+    return settings_view()
+
+
+# ------------------------------------------------------------------ markers API (for BackScore and others)
+def marker_of(path: str):
+    r = (intros.results.get(path) if intros else None) or {}
+    intro = {"start": r["start"], "end": r["end"], "source": r.get("source")} if r.get("start") is not None else None
+    return {"path": path, "intro": intro, "recap": None, "credits": None,
+            "analysed": bool(r), "pending": bool(intros and intros.is_pending(path))}
+
+
+@app.get("/api/markers")
+def markers(path: str):
+    """Markers for one episode. path is relative to the TV root, e.g. 'shows/Chucky/Season 01/x.mkv'."""
+    return marker_of(path.lstrip("/"))
+
+
+@app.get("/api/markers/all")
+def markers_all():
+    res = intros.results if intros else {}
+    return {"markers": {p: {"start": r["start"], "end": r["end"], "source": r.get("source")}
+                        for p, r in list(res.items()) if r.get("start") is not None}}
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return Response(json.dumps({"name": "Curator", "short_name": "Curator", "start_url": "/", "display": "standalone",
+                                "background_color": "#14161a", "theme_color": "#14161a",
+                                "icons": [{"src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}),
+                    media_type="application/manifest+json")

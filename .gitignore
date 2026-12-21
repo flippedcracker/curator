@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+/cache/
+/data/
+.env
+.DS_Store
+*~
+*.un~
+*.bak*
+.dev/
+scripts/test-server.env

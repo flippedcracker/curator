@@ -37,7 +37,9 @@
   .banner { background: #2b2414; border: 1px solid #5a4622; border-radius: var(--r); padding: 10px 14px; margin-bottom: 14px; }
   /* Search and bulk buttons stay in view under the header while the list scrolls. */
   .controls { position: sticky; top: var(--hdr, 55px); z-index: 4; background: var(--bg); margin: -8px -20px 0; padding: 8px 20px 2px; }
-  thead th { position: sticky; top: calc(var(--hdr, 55px) + var(--ctl, 120px)); background: var(--bg); z-index: 3; }
+  #libView thead th { position: sticky; top: calc(var(--hdr, 55px) + var(--ctl, 120px)); background: var(--bg); z-index: 3; }
+  /* Episode table in the details panel: heading sticks under the panel's own title bar. */
+  #drawer thead th { position: sticky; top: var(--dhead, 60px); background: var(--panel); z-index: 1; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
   .toolbar input[type=search] { width: 260px; }
   .counts { color: var(--dim); font-size: 13px; }
@@ -640,6 +642,9 @@ new ResizeObserver(() => {
   document.documentElement.style.setProperty("--hdr", $("header").offsetHeight + "px");
   document.documentElement.style.setProperty("--ctl", $("#controls").offsetHeight + "px");
 }).observe(document.body);
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--dhead", $("#drawer .head").offsetHeight + "px");
+}).observe($("#drawer .head"));
 
 const start = (location.hash || "#movie").slice(1);
 loadLibrary().then(() => { setTab(["movie", "show", "activity", "settings"].includes(start) ? start : "movie"); poll(); });

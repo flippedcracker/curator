@@ -8,7 +8,9 @@ File names (what Kodi, Jellyfin, Plex's local-media agent, Emby and BackScore re
                             season01-poster.jpg ... season-specials-poster.jpg
   Episode:                  <stem>.nfo  <stem>-thumb.jpg
 
-Existing files are left alone unless replace=True. Every write goes to a
+Existing files are left alone unless replace=True, and "existing" means any
+name the scanner accepts (Radarr's <stem>-poster.jpg, folder.jpg, cover.jpg…),
+not only the name Curator would choose. Every write goes to a
 temporary file first and is then renamed, so a half-written file never appears.
 """
 
@@ -19,7 +21,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from .library import is_image, nfo_ok
+from .library import (IMAGE_EXTS, is_image, list_dir, movie_art_names, nfo_ok, season_poster_names,
+                      show_art_names)
 from .tmdb import image_url, pick_image
 
 log = logging.getLogger("uvicorn.error")
@@ -44,21 +47,26 @@ def _atomic_write(dest: Path, data: bytes):
     tmp.replace(dest)
 
 
-def _exists_any_ext(dest: Path) -> bool:
-    """A real image is already there under this name (any extension). Broken files don't count."""
-    return any(dest.with_suffix(x).exists() and is_image(dest.with_suffix(x)) for x in EXISTING_IMAGE_EXTS)
-
-
 def is_image_bytes(b: bytes) -> bool:
     return (b[:3] == b"\xff\xd8\xff" or b[:8] == b"\x89PNG\r\n\x1a\n"
             or (b[:4] == b"RIFF" and b[8:12] == b"WEBP") or b[:4] == b"GIF8")
 
 
-def download(url: str, dest: Path, replace: bool, log_list: list) -> bool:
-    if not url:
-        return False
-    if not replace and _exists_any_ext(dest):
-        return False
+def existing_images(folder: Path, names) -> tuple[list, list]:
+    """(good, broken) image files in folder whose name (without extension) is one of names.
+    good is in the order of names, so good[0] is the file players use now."""
+    by_stem = {}
+    for e in list_dir(folder):
+        if e.is_file() and e.suffix.lower() in IMAGE_EXTS:
+            by_stem.setdefault(e.stem.lower(), []).append(e)
+    good, broken = [], []
+    for n in names:
+        for f in by_stem.get(n.lower(), []):
+            (good if is_image(f) else broken).append(f)
+    return good, broken
+
+
+def fetch(url: str, label: str, log_list: list):
     req = urllib.request.Request(url, headers={"User-Agent": "Curator"})
     for attempt in range(3):
         try:
@@ -67,23 +75,45 @@ def download(url: str, dest: Path, replace: bool, log_list: list) -> bool:
             break
         except OSError as e:
             if attempt == 2:
-                log_list.append(f"Couldn't download {dest.name}: {e}")
-                return False
+                log_list.append(f"Couldn't download {label}: {e}")
+                return None
             time.sleep(1 + attempt)
-    if len(data) < 1000:
-        log_list.append(f"Skipped {dest.name}: the download was empty")
+    if len(data) < 1000 or not is_image_bytes(data):
+        log_list.append(f"Skipped {label}: the download wasn't an image")
+        return None
+    return data
+
+
+def put_image(url: str, folder: Path, names: list, default: str, replace: bool, log_list: list) -> bool:
+    """Save one piece of artwork.
+
+    names: every file name (without extension) that counts as this artwork, as
+    the scanner reads them. If any of them is a real image and replace is
+    False, nothing happens. When replacing, the new image takes the name of the
+    one players use now (so <stem>-poster.jpg stays <stem>-poster.jpg);
+    otherwise it's saved as default. Broken files under these names are removed.
+    """
+    if not url:
         return False
-    if not is_image_bytes(data):
-        log_list.append(f"Skipped {dest.name}: the download wasn't an image")
+    good, broken = existing_images(folder, names)
+    if good and not replace:
         return False
-    fixed = dest.exists() and not is_image(dest)
-    for x in EXISTING_IMAGE_EXTS:  # don't leave poster.png (old, or broken) beside a new poster.jpg
-        other = dest.with_suffix(x)
-        if other != dest and other.exists() and (replace or not is_image(other)):
-            other.unlink()
-            fixed = fixed or not replace
+    ext = ".png" if url.lower().endswith(".png") else ".jpg"
+    dest = good[0].with_suffix(ext) if good else folder / (default + ext)
+    data = fetch(url, dest.name, log_list)
+    if data is None:
+        return False
     _atomic_write(dest, data)
-    log_list.append(f"{'Replaced broken' if fixed else 'Wrote'} {dest.name}")
+    old = good[0] if good and good[0] != dest else None   # e.g. poster.png replaced by poster.jpg
+    for f in broken + ([old] if old else []):
+        if f != dest and f.exists():
+            f.unlink()
+    if good:
+        log_list.append(f"Replaced {dest.name}")
+    elif broken:
+        log_list.append(f"Replaced broken {broken[0].name}" + (f" with {dest.name}" if broken[0].name != dest.name else ""))
+    else:
+        log_list.append(f"Wrote {dest.name}")
     return True
 
 
@@ -161,6 +191,13 @@ def png_logos(imgs):
     return [x for x in imgs.get("logos", []) if x.get("file_path", "").lower().endswith(".png")]
 
 
+def best_images(imgs: dict, lang: str) -> dict:
+    """The poster, fanart and logo Curator picks from a TMDB images list."""
+    return {"poster": pick_image(imgs.get("posters"), lang),
+            "fanart": pick_image(imgs.get("backdrops"), lang, textless=True),
+            "logo": pick_image(png_logos(imgs), lang)}
+
+
 # ------------------------------------------------------------------ movies
 def movie_nfo(d: dict, lang: str) -> ET.Element:
     root = ET.Element("movie")
@@ -208,19 +245,17 @@ def movie_nfo(d: dict, lang: str) -> ET.Element:
 def write_movie(video: Path, own_folder: bool, d: dict, lang: str, replace: bool) -> list:
     out = []
     stem, folder = video.stem, video.parent
-    write_xml(folder / f"{stem}.nfo", movie_nfo(d, lang), replace, out)
+    nfo = folder / f"{stem}.nfo"
+    if own_folder and not nfo_ok(nfo) and nfo_ok(folder / "movie.nfo"):
+        nfo = folder / "movie.nfo"   # the movie already has its .nfo under the other accepted name
+    write_xml(nfo, movie_nfo(d, lang), replace, out)
     imgs = d.get("images") or {}
-    names = ({"poster": "poster", "fanart": "fanart", "logo": "clearlogo"} if own_folder else
-             {"poster": f"{stem}-poster", "fanart": f"{stem}-fanart", "logo": f"{stem}-clearlogo"})
-    p = pick_image(imgs.get("posters"), lang)
-    if p:
-        download(image_url(p["file_path"]), folder / f"{names['poster']}.jpg", replace, out)
-    f = pick_image(imgs.get("backdrops"), lang, textless=True)
-    if f:
-        download(image_url(f["file_path"]), folder / f"{names['fanart']}.jpg", replace, out)
-    lg = pick_image(png_logos(imgs), lang)
-    if lg:
-        download(image_url(lg["file_path"]), folder / f"{names['logo']}.png", replace, out)
+    names = movie_art_names(stem, own_folder)
+    default = ({"poster": "poster", "fanart": "fanart", "logo": "clearlogo"} if own_folder else
+               {"poster": f"{stem}-poster", "fanart": f"{stem}-fanart", "logo": f"{stem}-clearlogo"})
+    for kind, pick in best_images(imgs, lang).items():
+        if pick:
+            put_image(image_url(pick["file_path"]), folder, names[kind], default[kind], replace, out)
     return out
 
 
@@ -291,30 +326,22 @@ def episode_nfo(show: dict, ep: dict, ep_end: dict | None) -> ET.Element:
     return root
 
 
-def season_poster_file(n: int) -> str:
-    return "season-specials-poster.jpg" if n == 0 else f"season{n:02d}-poster.jpg"
-
-
 def write_show(show_dir: Path, tv_root: Path, d: dict, seasons: dict, episodes: list, lang: str,
                replace: bool) -> list:
     """seasons: number -> TMDB season details. episodes: Curator episode dicts."""
     out = []
     write_xml(show_dir / "tvshow.nfo", tvshow_nfo(d, lang), replace, out)
     imgs = d.get("images") or {}
-    p = pick_image(imgs.get("posters"), lang)
-    if p:
-        download(image_url(p["file_path"]), show_dir / "poster.jpg", replace, out)
-    f = pick_image(imgs.get("backdrops"), lang, textless=True)
-    if f:
-        download(image_url(f["file_path"]), show_dir / "fanart.jpg", replace, out)
-    lg = pick_image(png_logos(imgs), lang)
-    if lg:
-        download(image_url(lg["file_path"]), show_dir / "clearlogo.png", replace, out)
+    names = show_art_names()
+    default = {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}
+    for kind, pick in best_images(imgs, lang).items():
+        if pick:
+            put_image(image_url(pick["file_path"]), show_dir, names[kind], default[kind], replace, out)
     for n, sd in seasons.items():
         sp = pick_image((sd.get("images") or {}).get("posters"), lang)
         path = sp["file_path"] if sp else sd.get("poster_path")
         if path:
-            download(image_url(path), show_dir / season_poster_file(n), replace, out)
+            put_image(image_url(path), show_dir, season_poster_names(n), season_poster_names(n)[0], replace, out)
     missing = 0
     for e in episodes:
         sd = seasons.get(e["season"]) or {}
@@ -330,7 +357,7 @@ def write_show(show_dir: Path, tv_root: Path, d: dict, seasons: dict, episodes: 
         if write_xml(nfo, episode_nfo(d, ep, ep_end), replace or wrong, out) and wrong and not replace:
             out[-1] = f"Replaced wrong {nfo.name}"
         if ep.get("still_path"):
-            download(image_url(ep["still_path"]), video.with_name(f"{video.stem}-thumb.jpg"), replace, out)
+            put_image(image_url(ep["still_path"]), video.parent, [f"{video.stem}-thumb"], f"{video.stem}-thumb", replace, out)
     if missing:
         out.append(f"{missing} episode(s) weren't found on TMDB (numbering may differ)")
     return out

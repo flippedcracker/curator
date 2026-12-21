@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from . import auth, library, writer
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
+from .tmdb import image_url as tmdb_image
 
 log = logging.getLogger("uvicorn.error")
 
@@ -163,10 +164,18 @@ def view(it, full=False):
                              for e in it["episodes"]]
             v["intro_count"] = sum(1 for e in it["episodes"] if (res.get(e["path"]) or {}).get("start") is not None)
     if full:
+        kinds = ["poster", "fanart", "logo"] + [f"season{n}" for n in it.get("seasons", [])]
+        v["art_files"] = {k: f.name for k in kinds if (f := art_file(it, k))}
         v["broken"] = it.get("broken", [])
         v["candidates"] = m.get("candidates") or []
         v["log"] = m.get("log") or []
     return v
+
+
+def art_file(it, kind):
+    if it["kind"] == "show":
+        return library.show_art_path(TV_DIR, it, kind)
+    return library.movie_art_path(MOVIES_DIR, it, kind) if not kind.startswith("season") else None
 
 
 def get_item(item_id):
@@ -472,12 +481,11 @@ def art(id: str, kind: str = "poster", w: int = 300):
     it = get_item(id)
     if kind not in ("poster", "fanart", "logo") and not (kind.startswith("season") and kind[6:].isdigit()):
         raise HTTPException(400, "Unknown artwork")
-    if it["kind"] == "show":
-        src = library.show_art_path(TV_DIR, it, kind)
-    else:
-        src = library.movie_art_path(MOVIES_DIR, it, kind) if not kind.startswith("season") else None
+    src = art_file(it, kind)
     if not src:
         raise HTTPException(404, "No artwork")
+    if w == 0:  # the original file, for the full-size viewer
+        return FileResponse(src, headers={"Cache-Control": "private, max-age=60"})
     w = max(80, min(w, 1280))
     st = src.stat()
     key = hashlib.sha1(f"{src}|{st.st_mtime_ns}|{st.st_size}|{w}".encode()).hexdigest()
@@ -498,6 +506,81 @@ def art(id: str, kind: str = "poster", w: int = 300):
         except OSError:
             return FileResponse(src)
     return FileResponse(out, headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ------------------------------------------------------------------ choosing artwork by hand
+def valid_kind(it, kind):
+    if kind in ("poster", "fanart", "logo"):
+        return True
+    return it["kind"] == "show" and kind.startswith("season") and kind[6:].isdigit()
+
+
+@app.get("/api/images")
+def images(id: str, kind: str):
+    """Every TMDB image that could fill this artwork slot, best first."""
+    it = get_item(id)
+    if not valid_kind(it, kind):
+        raise HTTPException(400, "Unknown artwork")
+    try:
+        tid = ensure_match(id)
+        save_store()
+        if not tid:
+            raise HTTPException(400, "Pick the right TMDB match first.")
+        tk = "movie" if it["kind"] == "movie" else "tv"
+        if kind.startswith("season"):
+            imgs = tmdb.season(tid, int(kind[6:])).get("images", {}).get("posters", [])
+        else:
+            all_imgs = tmdb.details(tk, tid).get("images") or {}
+            imgs = (writer.png_logos(all_imgs) if kind == "logo"
+                    else all_imgs.get("backdrops" if kind == "fanart" else "posters", []))
+    except TMDBError as e:
+        raise HTTPException(400, str(e))
+    lang = (setting("language") or "en-US").split("-")[0]
+    best = writer.pick_image(imgs, lang, textless=kind == "fanart")
+    rest = sorted((i for i in imgs if i is not best), key=lambda i: (-(i.get("vote_average") or 0), -(i.get("width") or 0)))
+    size = "w300" if kind == "logo" else ("w780" if kind == "fanart" else "w342")
+    return {"images": [{"path": i["file_path"], "thumb": tmdb_image(i["file_path"], size),
+                        "full": tmdb_image(i["file_path"]), "lang": i.get("iso_639_1"),
+                        "width": i.get("width"), "height": i.get("height"),
+                        "votes": i.get("vote_count") or 0, "best": i is best}
+                       for i in ([best] if best else []) + rest][:80]}
+
+
+class SetImage(BaseModel):
+    id: str
+    kind: str
+    path: str   # a TMDB file_path, e.g. /abc.jpg
+
+
+@app.post("/api/set-image")
+def set_image(body: SetImage):
+    it = get_item(body.id)
+    if not valid_kind(it, body.kind) or not body.path.startswith("/") or "/" in body.path[1:] or ".." in body.path:
+        raise HTTPException(400, "Bad request")
+    k = body.kind
+    if it["kind"] == "show":
+        folder = TV_DIR / it["file"]
+        if k.startswith("season"):
+            names = library.season_poster_names(int(k[6:]))
+            default = names[0]
+        else:
+            names, default = library.show_art_names()[k], {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}[k]
+    else:
+        video = MOVIES_DIR / it["file"]
+        folder = video.parent
+        names = library.movie_art_names(video.stem, it["own_folder"])[k]
+        base = {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}[k]
+        default = base if it["own_folder"] else f"{video.stem}-{base}"
+    out = []
+    if not writer.put_image(tmdb_image(body.path), folder, names, default, True, out):
+        raise HTTPException(502, "; ".join(out) or "Couldn't save the image")
+    m = match_of(body.id)
+    set_match(body.id, written_at=time.time(),
+              log=([{"t": time.time(), "lines": out}] + (m.get("log") or []))[:10])
+    save_store()
+    note(f"{it['name']}: {out[0]}", body.id)
+    rescan_item(body.id)
+    return view(get_item(body.id), full=True)
 
 
 # ------------------------------------------------------------------ settings

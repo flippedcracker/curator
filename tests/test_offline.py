@@ -161,6 +161,28 @@ def test_end_to_end():
     assert ET.parse(e2).getroot().findtext("showtitle") == "Chucky"
     assert main.index["items"][show]["broken"] == [] and main.index["items"][show]["has"]["episode_thumbs"] == 2
 
+    # Radarr-style art (<stem>-poster.jpg) counts as existing: no second poster.jpg is written,
+    # and "replace" rewrites it under its own name.
+    d2 = tmp / "movies/movies/Heat Two (1995)"
+    d2.mkdir(parents=True)
+    (d2 / "Heat Two (1995) Bluray-1080p.mkv").touch()
+    (d2 / "Heat Two (1995) Bluray-1080p-poster.jpg").write_bytes(JPEG + b"old")
+    (d2 / "Heat Two (1995) Bluray-1080p-fanart.jpg").write_bytes(JPEG)
+    (d2 / "folder.jpg").write_bytes(b"")   # broken, and an accepted poster name
+    main.run_scan()
+    h2 = "movie:movies/Heat Two (1995)/Heat Two (1995) Bluray-1080p.mkv"
+    main.store["matches"][h2] = {"tmdb_id": 949, "state": "picked"}
+    main.do_write(h2, replace=False)
+    names = sorted(x.name for x in d2.iterdir())
+    assert "poster.jpg" not in names and "fanart.jpg" not in names, names
+    assert "clearlogo.png" in names and "folder.jpg" in names, names   # untouched: a good poster comes first
+    lines = main.store["matches"][h2]["log"][0]["lines"]
+    assert not any("poster" in l and "Wrote" in l for l in lines), lines
+    before = (d2 / "Heat Two (1995) Bluray-1080p-poster.jpg").read_bytes()
+    main.do_write(h2, replace=True)
+    assert (d2 / "Heat Two (1995) Bluray-1080p-poster.jpg").read_bytes() != before
+    assert not (d2 / "poster.jpg").exists()
+
     # Nothing temporary left behind.
     assert not list(tmp.rglob("*.curator-tmp"))
 

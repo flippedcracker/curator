@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-from . import auth, library, music, writer
+from . import auth, library, music, runtime, writer
 from .music import MusicError
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
@@ -70,6 +70,10 @@ tmdb = TMDB(lambda: setting("tmdb_key"), lambda: setting("language") or "en-US",
 _contact = os.environ.get("MUSICBRAINZ_CONTACT", "").strip()
 sources = music.MusicSources(CACHE_DIR, setting, f"Curator/1.0 ( {_contact or 'self-hosted media manager'} )")
 intros = None
+durations = runtime.Durations(CACHE_DIR / "durations.json")
+LENGTHS_FILE = CACHE_DIR / "lengths.json"
+lengths = {}                                                  # item id -> {"checked_at", "issues": [...]}
+length_state = {"running": False, "done": 0, "total": 0}
 
 
 # ------------------------------------------------------------------ persistence
@@ -121,6 +125,7 @@ def run_scan():
         sync_all_markers()
         if setting("auto_write"):
             auto_fill()
+        threading.Thread(target=check_all_lengths, daemon=True, name="lengths").start()
         n = {k: sum(i["kind"] == k for i in items.values()) for k in ("movie", "show", "artist")}
         note(f"Library scan: {n['movie']} movies, {n['show']} shows, {n['artist']} artists ({time.time() - t0:.0f}s)")
     except Exception:
@@ -128,6 +133,68 @@ def run_scan():
         note("Library scan failed; see the container log")
     finally:
         index["scanning"] = False
+
+
+# ------------------------------------------------------------------ length check
+def check_length(it) -> bool:
+    """Compare the item's files with TMDB's runtimes. False when it can't be checked (not matched)."""
+    if it["kind"] not in ("movie", "show") or not setting("tmdb_key"):
+        return False
+    tid = match_of(it["id"]).get("tmdb_id")
+    if not tid:
+        return False
+    try:
+        if it["kind"] == "movie":
+            issues = runtime.check_movie(durations, MOVIES_DIR / it["file"], it["file"], tmdb.details("movie", tid))
+        else:
+            seasons = {}
+            for n in it["seasons"]:
+                try:
+                    seasons[n] = tmdb.season(tid, n)
+                except TMDBError:
+                    pass
+            issues = runtime.check_show(durations, TV_DIR, it["episodes"], seasons, writer.tmdb_episodes_for)
+    except TMDBError:
+        return False
+    with lock:
+        lengths[it["id"]] = {"checked_at": time.time(), "issues": issues}
+    return True
+
+
+def check_all_lengths():
+    with lock:
+        if length_state["running"]:
+            return
+        length_state.update(running=True, done=0)
+        items = [it for it in index["items"].values() if it["kind"] in ("movie", "show") and match_of(it["id"]).get("tmdb_id")]
+        length_state["total"] = len(items)
+    try:
+        flagged = 0
+        for n, it in enumerate(items):
+            check_length(it)
+            flagged += bool(lengths.get(it["id"], {}).get("issues"))
+            length_state["done"] = n + 1
+            if n % 100 == 99:
+                save_lengths()
+        save_lengths()
+        if flagged:
+            note(f"Length check: {flagged} title(s) have files much shorter or longer than TMDB's runtime")
+    except Exception:
+        log.exception("Length check failed")
+    finally:
+        length_state["running"] = False
+
+
+def save_lengths():
+    durations.save()
+    with lock:
+        text = json.dumps(lengths)
+    try:
+        tmp = LENGTHS_FILE.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(LENGTHS_FILE)
+    except OSError as e:
+        log.warning("Could not save length results: %s", e)
 
 
 def rescan_item(item_id: str):
@@ -173,6 +240,7 @@ def view(it, full=False):
     m = match_of(it["id"])
     v = {k: it[k] for k in ("id", "kind", "category", "name", "file", "guess_title", "guess_year", "ids", "has")}
     v["broken_count"] = len(it.get("broken", []))
+    v["length_issues"] = len((lengths.get(it["id"]) or {}).get("issues") or [])
     v["missing"] = missing(it)
     v["match"] = {k: m.get(k) for k in ("tmdb_id", "mbid", "title", "year", "state", "error", "written_at")} if m else None
     if v["match"]:
@@ -199,6 +267,9 @@ def view(it, full=False):
         if full:
             v["albums"] = it["albums"]
             v["loose_tracks"] = it["loose_tracks"]
+    if full and it["kind"] in ("movie", "show"):
+        lc = lengths.get(it["id"])
+        v["lengths"] = {"checked": bool(lc), "issues": (lc or {}).get("issues") or []}
     if full:
         kinds = (["poster", "fanart", "logo"] + [f"season{n}" for n in it.get("seasons", [])]
                  + [f"album{n}" for n in range(len(it.get("albums", [])))])
@@ -360,6 +431,8 @@ def do_write(item_id, replace):
         save_index()
     if it["kind"] == "show" and setting("auto_intros"):
         queue_intros(get_item(item_id))
+    if check_length(get_item(item_id)):
+        save_lengths()
 
 
 def finish_write(it, out):
@@ -498,6 +571,10 @@ async def lifespan(_app):
         save_store()
     auth.init()
     intros = IntroFinder(DATA_DIR / "markers.json", lambda p: TV_DIR / p, on_done=after_intro_season)
+    try:
+        lengths.update(json.loads(LENGTHS_FILE.read_text()))
+    except (OSError, ValueError):
+        pass
     try:
         saved = json.loads(INDEX_FILE.read_text())
         index["items"], index["scanned_at"] = saved["items"], saved["scanned_at"]
@@ -687,6 +764,7 @@ def jobs_status():
         return {"queued": len(job_state["queued"]), "current": cur[1] if cur else None,
                 "current_action": cur[0] if cur else None, "done": job_state["done"],
                 "intro_pending": len(intros.pending) if intros else 0,
+                "lengths": dict(length_state),
                 "scanning": index["scanning"], "activity": list(activity)[:60]}
 
 

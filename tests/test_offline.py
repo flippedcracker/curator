@@ -503,6 +503,51 @@ def test_music():
     main.store["settings"].update(fanart_key="", lidarr_url="", lidarr_key="")
 
 
+def test_lengths():
+    """Files far shorter or longer than TMDB's runtime, or unreadable, are flagged."""
+    from app import runtime
+    assert runtime.verdict(None, 1320, "episode") == "unreadable"
+    assert runtime.verdict(1250, 1320, "episode") is None              # a minute short: fine
+    assert runtime.verdict(2520, 3600, "episode") is None              # "60 minutes" on TMDB, 42 without ads: fine
+    assert runtime.verdict(480, 1320, "episode") == "short"
+    assert runtime.verdict(2640, 1320, "episode") == "long"
+    assert runtime.verdict(9000, 6600, "movie") is None                # an extended cut
+    assert runtime.verdict(120, 180, "episode") is None                # TMDB runtime too small to judge
+    d = Path(tempfile.mkdtemp())
+    for n in ("A - S01E01 - Pilot.mkv", "A - S01E02 - Two.mkv", "A - S01E03-04 - Three.mkv"):
+        (d / n).write_bytes(b"x")
+    fake = {"A - S01E01 - Pilot.mkv": 1300.0, "A - S01E02 - Two.mkv": 500.0, "A - S01E03-04 - Three.mkv": 2600.0}
+    saved = runtime.probe
+    runtime.probe = lambda f: fake[f.name]
+    try:
+        durs = runtime.Durations(d / "durations.json")
+        seasons = {1: {"episodes": [{"season_number": 1, "episode_number": n, "name": t, "runtime": 22}
+                                    for n, t in ((1, "Pilot"), (2, "Two"), (3, "Three"), (4, "Four"))]}}
+        eps = [{"path": "A - S01E01 - Pilot.mkv", "season": 1, "episode": 1, "episode_end": None},
+               {"path": "A - S01E02 - Two.mkv", "season": 1, "episode": 2, "episode_end": None},
+               {"path": "A - S01E03-04 - Three.mkv", "season": 1, "episode": 3, "episode_end": 4}]
+        issues = runtime.check_show(durs, d, eps, seasons, writer.tmdb_episodes_for)
+        # E02 is 8 minutes of a 22-minute episode. E03-04 is one 43-minute file named after "Three" only:
+        # the title check keeps just that episode, so it's flagged as long rather than passed as a double.
+        assert [(x["path"], x["problem"]) for x in issues] == [("A - S01E02 - Two.mkv", "short"),
+                                                              ("A - S01E03-04 - Three.mkv", "long")], issues
+        # A season whose files all run 10 minutes while TMDB says 30: TMDB is wrong, not the files.
+        names = [f"B - S02E{n:02d} - Ep {n}.mkv" for n in range(1, 7)]
+        for n in names:
+            (d / n).write_bytes(b"x")
+            fake[n] = 600.0
+        fake[names[5]] = 250.0                                         # …but this one is cut short
+        s2 = {2: {"episodes": [{"season_number": 2, "episode_number": k, "name": f"Ep {k}", "runtime": 30} for k in range(1, 7)]}}
+        eps2 = [{"path": n, "season": 2, "episode": k + 1, "episode_end": None} for k, n in enumerate(names)]
+        issues = runtime.check_show(durs, d, eps2, s2, writer.tmdb_episodes_for)
+        assert [(x["path"], x["problem"]) for x in issues] == [(names[5], "short")], issues
+        # Cached: an unchanged file isn't probed again.
+        runtime.probe = lambda f: (_ for _ in ()).throw(AssertionError("probed again"))
+        assert durs.get(d / "A - S01E01 - Pilot.mkv") == (1300.0, True)
+    finally:
+        runtime.probe = saved
+
+
 if __name__ == "__main__":
     test_parsing()
     test_multi_episode_nfos()
@@ -510,6 +555,7 @@ if __name__ == "__main__":
     test_end_to_end()
     test_marker_sync()
     test_credits_detection()
+    test_lengths()
     test_auto_fill()
     test_episode_titles()
     test_music()

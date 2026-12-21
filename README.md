@@ -38,6 +38,14 @@ and serves those markers to other apps.
   .nfo keeps the file's own numbers); if it matches none, nothing is written
   for that episode and the activity log says why. Files without a title in
   their name are matched by number.
+- **Check lengths.** After each library scan, every file of a matched title is
+  compared with TMDB's runtime (episodes through the same title-checked
+  matching as the .nfo files). Files under 70% of it, over 160% (150% for
+  movies) or that ffprobe can't read show a "wrong length" badge and appear
+  under the "Wrong length" filter. TMDB's runtimes are often nominal, so an
+  episode is only flagged when it's also far off from the other episodes of its
+  season. Durations are cached by size and date, so after the first run only
+  new files are read. Titles need a TMDB match to be checked.
 - **Find intros and end credits** in TV episodes. Intros: chapter markers, or
   the stretch of audio that repeats across a season's openings (BackScore's
   detector). Credits: chapter markers; credits rolling on true black near the

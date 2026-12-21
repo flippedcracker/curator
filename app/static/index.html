@@ -190,6 +190,7 @@
         <option value="eps" data-video>Episodes without .nfo</option>
         <option value="covers" data-music>Albums without a cover</option>
         <option value="broken">Broken files</option>
+        <option value="length" data-video>Wrong length</option>
         <option value="complete">Complete</option>
         <option value="error">Errors</option>
       </select>
@@ -308,7 +309,8 @@
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmtT = s => { s = Math.round(s); return `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`; };
+const fmtT = s => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${x}` : `${m}:${x}`; };
 let lib = {items: []}, tab = "movie", selected = new Set(), limit = 300, openId = null, lastStamp = "";
 
 async function api(path, opts = {}) {
@@ -348,6 +350,7 @@ function matches(i) {
     case "covers": return m.includes("album covers");
     case "eps": return m.includes("episode nfos");
     case "broken": return i.broken_count > 0;
+    case "length": return i.length_issues > 0;
     case "complete": return m.length === 0;
     case "error": return !!i.match?.error;
   }
@@ -370,6 +373,7 @@ function filesCell(i) {
        + badge(h.episode_nfos >= ne, `Episodes ${h.episode_nfos}/${ne}`, h.episode_nfos > 0);
   }
   if (i.broken_count) s += ` <span class="b no" title="Files that exist but aren't valid images or are empty">${i.broken_count} broken</span>`;
+  if (i.length_issues) s += ` <span class="b part" title="Files much shorter or longer than TMDB's runtime, or unreadable">${i.length_issues} wrong length</span>`;
   return s;
 }
 function matchCell(i) {
@@ -518,6 +522,14 @@ async function openItem(id, fresh = false) {
   if (i.broken?.length) {
     h += `<p class="state-error" style="margin-bottom:4px">${i.broken.length} file(s) here aren't valid: empty, or not image data. “Write missing files” replaces them.</p>
           <div class="log">${i.broken.map(b => esc(b.split("/").slice(-2).join("/"))).join("\n")}</div>`;
+  }
+  if (i.lengths) {
+    const L = i.lengths, what = {short: "too short", long: "too long", unreadable: "can't be read"};
+    if (!L.checked) h += `<p class="sub">Length check: ${m?.tmdb_id ? "not done yet (it runs after each library scan)" : "needs a TMDB match"}.</p>`;
+    else if (!L.issues.length) h += `<p class="sub">Length check: every file is about as long as TMDB says.</p>`;
+    else h += `<p class="state-review" style="margin-bottom:4px">${L.issues.length} file(s) don't match TMDB's runtime:</p><div class="log">` +
+      L.issues.map(x => `${esc(x.path.split("/").pop())}\n  ${what[x.problem]}: ${x.actual ? fmtT(x.actual) : "?"}` +
+        (x.expected ? ` (TMDB: ${fmtT(x.expected)})` : "")).join("\n") + `</div>`;
   }
   if (i.log?.length) {
     h += `<div class="log">${i.log.map(l => `${new Date(l.t * 1000).toLocaleString()}\n  ${l.lines.map(esc).join("\n  ")}`).join("\n\n")}</div>`;
@@ -702,10 +714,11 @@ async function poll() {
   clearTimeout(pollTimer);
   let s;
   try { s = await api("/api/jobs"); } catch { pollTimer = setTimeout(poll, 10000); return; }
-  const busy = s.scanning || s.queued || s.current || s.intro_pending;
+  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.lengths?.running;
   const st = $("#status");
   st.classList.toggle("busy", !!busy);
-  st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes` : "Idle";
+  st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes`
+    : s.lengths?.running ? `Checking lengths · ${s.lengths.done}/${s.lengths.total}` : "Idle";
   $("#act").innerHTML = s.activity.map(a => `<div><time>${new Date(a.t * 1000).toLocaleTimeString()}</time>${esc(a.msg)}</div>`).join("") || `<span class="sub">Nothing yet.</span>`;
   const stamp = `${s.done}|${s.scanning}|${s.current}|${s.activity[0]?.t}`;
   if (stamp !== lastStamp) {

@@ -290,6 +290,43 @@ def test_auto_fill():
         main.jobs.get()
 
 
+def test_episode_titles():
+    """Files numbered differently from TMDB (TVDB order) get the episode their title names."""
+    from app.library import episode_title, parse_episode
+    assert parse_episode("Show.S02E03.1080p.WEB-DL.mkv") == (2, 3, None)       # 1080 isn't a 2nd episode
+    assert episode_title("The.A-Team.1x01-02.Mexican.Slayride.SD.TV.avi") == "Mexican Slayride"
+    assert episode_title("Show - S01E05 - Episode 5 WEBDL-1080p.mkv") == ""
+    assert episode_title("The.West.Wing.6x12.365.Days.720p.WEB-DL.mkv") == "365 Days"
+    assert episode_title("Adventure.Time.2x15.The.Real.You.HD.TV.mkv") == "The Real You"
+    assert episode_title("The X-Files - S02E16 - Colony (1) Bluray-1080p.mkv") == "Colony (1)"
+    assert episode_title("Show - S01E01E02 - Pilot WEBDL-1080p.mkv") == "Pilot"
+    assert library.same_title("No Mas", "No Más") and not library.same_title("Pros and Cons", "Children of Jamestown")
+    names = ["Mexican Slayride", "Children of Jamestown", "Pros and Cons"]
+    seasons = {1: {"episodes": [{"season_number": 1, "episode_number": i + 1, "name": n, "id": i}
+                                for i, n in enumerate(names)]}}
+    ep = lambda name, s, e, end=None: {"path": f"shows/A/Season 01/{name}", "season": s, "episode": e, "episode_end": end}
+    f, how = writer.tmdb_episodes_for(ep("The.A-Team.1x01-02.Mexican.Slayride.SD.TV.avi", 1, 1, 2), seasons)
+    assert how == "number" and [x["name"] for x in f] == ["Mexican Slayride"]
+    f, how = writer.tmdb_episodes_for(ep("The.A-Team.1x03.Children.of.Jamestown.SD.TV.avi", 1, 3), seasons)
+    assert how == "moved" and f[0]["episode_number"] == 2
+    f, how = writer.tmdb_episodes_for(ep("A - S01E02 - Something Else Entirely.mkv", 1, 2), seasons)
+    assert how == "unsure" and f == "Children of Jamestown"
+    f, how = writer.tmdb_episodes_for(ep("A - S01E03.mkv", 1, 3), seasons)
+    assert how == "number" and f[0]["name"] == "Pros and Cons"
+    f, how = writer.tmdb_episodes_for(ep("A - S01E09 - Nowhere.mkv", 1, 9), seasons)
+    assert how == "missing"
+    # The NFO keeps the file's own numbers, so the scan doesn't call it wrong.
+    tmp = Path(tempfile.mkdtemp())
+    v = tmp / "A/Season 01/The.A-Team.1x03.Children.of.Jamestown.SD.TV.avi"
+    v.parent.mkdir(parents=True)
+    v.write_bytes(b"")
+    out = writer.write_show(tmp / "A", tmp, {"name": "A"}, seasons,
+                            [dict(ep(v.name, 1, 3), path=str(v.relative_to(tmp)))], "en-US", False)
+    root = ET.parse(v.with_suffix(".nfo")).getroot()
+    assert (root.findtext("title"), root.findtext("episode")) == ("Children of Jamestown", "3"), out
+    assert any("matched by title" in line for line in out)
+
+
 if __name__ == "__main__":
     test_parsing()
     test_multi_episode_nfos()
@@ -297,4 +334,5 @@ if __name__ == "__main__":
     test_end_to_end()
     test_marker_sync()
     test_auto_fill()
+    test_episode_titles()
     print("ok", tmp)

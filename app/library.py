@@ -13,6 +13,7 @@ TV root, the same relative path BackScore uses, so markers can be shared.
 """
 
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -28,7 +29,7 @@ EXTRA_DIRS = {
 EXTRA_SUFFIXES = ("-sample", ".sample", "-trailer", "-featurette", "-deleted",
                   "-behindthescenes", "-interview", "-scene", "-short", "-other")
 SEASON_DIR_RE = re.compile(r"^(?:season|series|staffel|saison)[\s._-]*(\d{1,3})\b|^s(\d{1,3})$|^(specials?)$", re.I)
-EPISODE_RE = re.compile(r"(?:^|[\s._\-\[])s(\d{1,3})[\s._-]?e(\d{1,4})(?:[\s._-]?e?(\d{1,4}))?|(?:^|[\s._\-\[])(\d{1,2})x(\d{2,3})(?:-(?:\d{1,2}x)?(\d{2,3}))?\b", re.I)
+EPISODE_RE = re.compile(r"(?:^|[\s._\-\[])s(\d{1,3})[\s._-]?e(\d{1,4})(?:(?:[\s._-]?e|-)(\d{1,4}))?(?![\dpi])|(?:^|[\s._\-\[])(\d{1,2})x(\d{2,3})(?:-(?:\d{1,2}x)?(\d{2,3}))?\b", re.I)
 YEAR_RE = re.compile(r"[\(\[\s._-]((?:19|20)\d{2})(?=[\)\]\s._-]|$)")
 ID_RES = {
     "tmdb": re.compile(r"[\[{(]tmdb(?:id)?[-=\s]?(\d+)[\]})]", re.I),
@@ -339,6 +340,65 @@ def parse_episode(name: str):
     else:
         s, e, e2 = int(m.group(4)), int(m.group(5)), m.group(6)
     return s, e, (int(e2) if e2 and int(e2) > e else None)
+
+
+# Where the episode title in a file name ends: release and quality tags. Words that also occur in
+# titles ("Real", "Web", "Proper") only count in the capitals release names use.
+_TAG_RE = re.compile(
+    r"(?:^|[\s._\-\[(])(?:(?i:web[\s._-]?dl|webrip|blu[\s._-]?ray|bdrip|brrip|hdtv|sdtv|dvdrip|remux|raw-hd|"
+    r"x26[45]|h\.?26[45]|hevc|xvid|divx|\d{3,4}[pi])|WEB|DVD|PROPER|REPACK|REAL|UHD|HDR\d*|SD|HD|TV|AAC|AC3|DTS)"
+    r"(?=$|[\s._\-\])])|[\s._-]Unknown$")
+_GENERIC_TITLE_RE = re.compile(r"^(?:(?:episode|ep|chapter|part|tba|tbd)\s*(?:\d+|one|two|three|four|five|six|seven|"
+                               r"eight|nine|ten|eleven|twelve)?|\d+)$")
+
+
+def episode_title(name: str) -> str:
+    """The episode title a file name carries after its S01E01 / 1x01 tag, or "" when there's none
+    ("Show - S01E03 - Pros and Cons WEBDL-1080p.mkv" -> "Pros and Cons")."""
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    m = EPISODE_RE.search(stem)
+    if not m:
+        return ""
+    rest = stem[m.end():]
+    # leftover second-episode tags (-E02, E02, -1x02, -02), but not a title that starts with a number
+    rest = re.sub(r"^(?:[\s._]*-?[\s._]*(?:e|\d{1,2}x)\d{1,4}\b|[\s._]*-\d{1,4}\b)*", "", rest, flags=re.I)
+    if " " not in rest.strip() and "." in rest:   # dotted release name: The.A-Team.1x03.Children.of.Jamestown.SD.TV
+        rest = rest.replace(".", " ").replace("_", " ")
+    tag = _TAG_RE.search(rest)
+    if tag:
+        rest = rest[:tag.start()]
+    title = rest.strip(" ._-[")
+    while title.endswith(("(", "[")) or (title.endswith(")") and title.count("(") < title.count(")")):
+        title = title[:-1].rstrip(" ._-")
+    if len(re.sub(r"[^a-z0-9]", "", title.lower())) < 3 or _GENERIC_TITLE_RE.match(title.lower()):
+        return ""   # too short or generic to check ("x", "Episode 5"): match by number alone
+    return title
+
+
+def checkable_title(t: str) -> bool:
+    """False for placeholder titles ("Episode One", "TBA") that can't confirm which episode it is."""
+    n = re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+    return len(n.replace(" ", "")) >= 3 and not _GENERIC_TITLE_RE.match(n)
+
+
+def same_title(a: str, b: str) -> bool:
+    """Episode titles that name the same episode, allowing small differences between TVDB and TMDB
+    ("The Beast From the Belly of a Boeing" / "The Beast from the Belly of a Boeing", "Pilot (1)" / "Pilot")."""
+    def n(t):
+        t = unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode()   # "No Más" = "No Mas"
+        t = re.sub(r"[^a-z0-9]+", " ", t.lower().replace("&", " and ")).strip()
+        t = re.sub(r" (?:part|pt)? ?(?:\d|one|two|three|i|ii|iii)$", "", t)   # "Colony (1)", "Finale Part 2"
+        return re.sub(r"^(the|a|an) ", "", t)
+    x, y = n(a), n(b)
+    if not x or not y:
+        return False
+    if x == y:
+        return True
+    import difflib
+    if difflib.SequenceMatcher(None, x, y).ratio() >= 0.88:
+        return True
+    short, long_ = sorted((x, y), key=len)
+    return len(short) >= 8 and (long_.startswith(short + " ") or long_.endswith(" " + short))
 
 
 def looks_like_show(d: Path, entries) -> bool:

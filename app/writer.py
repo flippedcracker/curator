@@ -26,6 +26,7 @@ from pathlib import Path
 from .library import (IMAGE_EXTS, is_image, list_dir, movie_art_names, nfo_ok, season_poster_names,
                       show_art_names)
 from .tmdb import image_url, pick_image
+from .library import checkable_title, episode_title, same_title
 
 log = logging.getLogger("uvicorn.error")
 PUID = os.environ.get("PUID")
@@ -371,24 +372,78 @@ def write_show(show_dir: Path, tv_root: Path, d: dict, seasons: dict, episodes: 
         path = sp["file_path"] if sp else sd.get("poster_path")
         if path:
             put_image(image_url(path), show_dir, season_poster_names(n), season_poster_names(n)[0], replace, out)
-    missing = 0
+    missing, unsure, moved = [], [], []
     for e in episodes:
-        sd = seasons.get(e["season"]) or {}
-        by_num = {x["episode_number"]: x for x in sd.get("episodes", [])}
-        ep = by_num.get(e["episode"])
-        if not ep:
-            missing += 1
+        found, how = tmdb_episodes_for(e, seasons)
+        tag = f"S{e['season']:02d}E{e['episode']:02d}"
+        if how == "missing":
+            missing.append(tag)
             continue
+        if how == "unsure":
+            unsure.append(f"{tag} “{episode_title(Path(e['path']).name)}” (TMDB {tag}: “{found}”)")
+            continue
+        if how == "moved":
+            moved.append(f"{tag} → TMDB S{found[0]['season_number']:02d}E{found[0]['episode_number']:02d}")
         video = tv_root / e["path"]
-        # A file holding several episodes (S01E01-02) gets one <episodedetails> per episode.
-        last = e.get("episode_end") or e["episode"]
-        blocks = [episode_nfo(d, by_num[n]) for n in range(e["episode"], last + 1) if n in by_num]
+        # Keep the file's numbers in the .nfo (the player matches it to the file by them); the rest
+        # comes from the TMDB episode it really is. A multi-episode file gets one block per episode.
+        blocks = []
+        for i, x in enumerate(found):
+            x = dict(x, season_number=e["season"], episode_number=e["episode"] + i)
+            blocks.append(episode_nfo(d, x))
+        ep = found[0]
         nfo = video.with_suffix(".nfo")
         wrong = nfo_ok(nfo) and not e.get("has_nfo", True)   # the scan found it describes another episode
         if write_xml(nfo, blocks if len(blocks) > 1 else blocks[0], replace or wrong, out) and wrong and not replace:
             out[-1] = f"Replaced wrong {nfo.name}"
         if ep.get("still_path"):
             put_image(image_url(ep["still_path"]), video.parent, [f"{video.stem}-thumb"], f"{video.stem}-thumb", replace, out)
+    if moved:
+        out.append(f"{len(moved)} episode(s) are numbered differently on TMDB; matched by title: "
+                   + ", ".join(moved[:6]) + (" …" if len(moved) > 6 else ""))
+    if unsure:
+        out.append(f"{len(unsure)} episode(s) skipped: the title in the file name doesn't match TMDB's — "
+                   + "; ".join(unsure[:4]) + (" …" if len(unsure) > 4 else ""))
     if missing:
-        out.append(f"{missing} episode(s) weren't found on TMDB (numbering may differ)")
+        out.append(f"{len(missing)} episode(s) weren't found on TMDB: " + ", ".join(missing[:8])
+                   + (" …" if len(missing) > 8 else ""))
     return out
+
+
+def tmdb_episodes_for(e: dict, seasons: dict):
+    """Which TMDB episode(s) a file holds: (episodes, how).
+    how: "number" (its numbers match and so does its title, or it has no title), "moved" (the title
+    belongs to another TMDB episode, as when TVDB and TMDB number a show differently), "unsure"
+    (episodes is then TMDB's title for that number) or "missing" (nothing fits)."""
+    title = episode_title(Path(e["path"]).name)
+    sd = seasons.get(e["season"]) or {}
+    by_num = {x["episode_number"]: x for x in sd.get("episodes", [])}
+    last = e.get("episode_end") or e["episode"]
+    numbered = [by_num[n] for n in range(e["episode"], last + 1) if n in by_num]
+    if not title:
+        return (numbered, "number") if numbered else ([], "missing")
+    # Several titles in one file: "Pilot (1) + Pilot (2)", "Title A / Title B".
+    parts = [t.strip() for t in re.split(r"\s+[+&/]\s+|\s+-\s+(?=\S)", title) if t.strip()] or [title]
+    if numbered and not any(checkable_title(x.get("name")) for x in numbered):
+        return numbered, "number"   # TMDB only has "Episode 3" here: nothing to compare
+    fits = [x for x in numbered if same_title(title, x.get("name")) or any(same_title(p, x.get("name")) for p in parts)]
+    if fits:   # for S01E01-02 holding one long pilot, only the TMDB episodes its title names
+        return fits, "number"
+    # The title names a different episode: look in this season first, then the others.
+    pool = list(sd.get("episodes", [])) + [x for n, s2 in sorted(seasons.items()) if n != e["season"]
+                                           for x in (s2 or {}).get("episodes", [])]
+    hits = []
+    for p in dict.fromkeys([title] + parts):   # whole title first, then segments ("Live part - Cartoon")
+        cand = [x for x in pool if same_title(p, x.get("name"))]
+        if not cand:
+            continue
+        near = min(cand, key=lambda x: (x["season_number"] != e["season"], abs(x["episode_number"] - e["episode"])))
+        if near not in hits:
+            hits.append(near)
+        if p == title:
+            break
+    if hits:
+        return hits, "moved"
+    if numbered:
+        return numbered[0].get("name") or "?", "unsure"
+    return [], "missing"

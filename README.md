@@ -31,6 +31,13 @@ and serves those markers to other apps.
   and gaps TMDB can't fill (say, no clear logo) aren't retried every scan.
   Turn off the Kodi metadata writers in Sonarr and Radarr so only one tool
   writes these files.
+- **Episodes numbered differently.** Sonarr names files by TVDB's numbering,
+  which sometimes differs from TMDB's (a two-part pilot counted as one episode,
+  say). Before writing an episode's .nfo, Curator compares the title in the file
+  name with TMDB's: if it names another TMDB episode, that one is used (the
+  .nfo keeps the file's own numbers); if it matches none, nothing is written
+  for that episode and the activity log says why. Files without a title in
+  their name are matched by number.
 - **Find intros** in TV episodes, using chapter markers or by comparing audio
   fingerprints across a season. This is BackScore's detector. Results are kept
   in `/data/markers.json` and served by the marker API.

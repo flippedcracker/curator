@@ -40,6 +40,7 @@ DEFAULT_SETTINGS = {
     "marker_api_key": "",
     "auto_intros": True,   # look for intros after writing a show's files
     "rescan_hours": 6,     # full library scan every N hours (0 = only at startup and by hand)
+    "auto_write": False,   # after each scan, write missing files for titles matched with confidence
 }
 
 lock = threading.RLock()
@@ -105,6 +106,8 @@ def run_scan():
             index["scanned_at"] = time.time()
         save_index()
         sync_all_markers()
+        if setting("auto_write"):
+            auto_fill()
         m = sum(i["kind"] == "movie" for i in items.values())
         note(f"Library scan: {m} movies, {len(items) - m} shows ({time.time() - t0:.0f}s)")
     except Exception:
@@ -209,6 +212,8 @@ def worker():
                 ensure_match(item_id, force=opts.get("force", False))
             elif action == "write":
                 do_write(item_id, opts.get("replace", False))
+                if opts.get("auto"):  # remember what was still missing, so the next scan doesn't retry it
+                    set_match(item_id, auto_missing=sorted(missing(get_item(item_id))))
         except TMDBError as e:
             set_match(item_id, error=str(e))
             note(f"{item_id.split(':', 1)[1]}: {e}", item_id)
@@ -307,6 +312,28 @@ def sync_markers(it) -> int:
     if changed:
         note(f"{it['name']}: intro markers saved in {changed} .nfo file(s)", it["id"])
     return changed
+
+
+def auto_fill():
+    """After a scan: write the missing files of every title that can be matched with confidence.
+    Skipped: titles waiting for a person to pick a match, and titles whose gaps are exactly the
+    ones left after the last automatic try (e.g. TMDB has no clear logo for it)."""
+    with lock:
+        items = list(index["items"].values())
+    queued = 0
+    for it in items:
+        gaps = missing(it)
+        m = match_of(it["id"])
+        if not gaps or m.get("state") == "review" or m.get("auto_missing") == sorted(gaps):
+            continue
+        queued += enqueue("write", it["id"], replace=False, auto=True)
+    # New episodes of shows that already have intros get theirs found too.
+    shows = [it for it in items if it["kind"] == "show" and intros
+             and any(e["path"] in intros.results for e in it["episodes"])]
+    for it in shows:
+        queue_intros(it)
+    if queued:
+        note(f"Automatic fill: {queued} title(s) queued")
 
 
 def sync_all_markers():
@@ -664,6 +691,7 @@ class SettingsIn(BaseModel):
     language: str | None = None
     auto_intros: bool | None = None
     rescan_hours: float | None = None
+    auto_write: bool | None = None
     new_marker_key: bool = False
 
 
@@ -673,7 +701,7 @@ def settings_view():
     return {"tmdb_key_set": bool(key), "tmdb_key_hint": (key[:4] + "…" + key[-4:]) if len(key) > 10 else "",
             "tmdb_key_from_env": not s.get("tmdb_key") and bool(os.environ.get("TMDB_API_KEY")),
             "language": s.get("language"), "auto_intros": s.get("auto_intros"),
-            "rescan_hours": s.get("rescan_hours", 6),
+            "rescan_hours": s.get("rescan_hours", 6), "auto_write": bool(s.get("auto_write")),
             "marker_api_key": s.get("marker_api_key"),
             "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR)}
 
@@ -691,6 +719,8 @@ def post_settings(body: SettingsIn):
             s["tmdb_key"] = body.tmdb_key.strip()
         if body.language:
             s["language"] = body.language.strip()
+        if body.auto_write is not None:
+            s["auto_write"] = body.auto_write
         if body.rescan_hours is not None:
             s["rescan_hours"] = max(0.0, body.rescan_hours)
         if body.auto_intros is not None:

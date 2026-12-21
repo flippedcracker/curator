@@ -23,6 +23,14 @@ and serves those markers to other apps.
 - **Write** the files listed below. Existing files are kept unless you choose
   "Replace all files". Each file is written to a temporary name first and then
   renamed, so a half-written file never appears.
+- **Keep up with new downloads.** The library is rescanned every 6 hours
+  (Settings), and opening a title re-reads its folder. With "Fill in missing
+  files automatically" on, each scan writes the missing files of every title
+  Curator can match with confidence, and finds intros for new episodes of
+  shows that already have them. Titles that need a match picked wait for you,
+  and gaps TMDB can't fill (say, no clear logo) aren't retried every scan.
+  Turn off the Kodi metadata writers in Sonarr and Radarr so only one tool
+  writes these files.
 - **Find intros** in TV episodes, using chapter markers or by comparing audio
   fingerprints across a season. This is BackScore's detector. Results are kept
   in `/data/markers.json` and served by the marker API.

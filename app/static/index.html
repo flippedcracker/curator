@@ -203,6 +203,8 @@
         <span class="help">Used for titles, plots and which posters and logos are preferred.</span>
       </label>
       <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros automatically after writing a show's files</label>
+      <label class="row-flex"><input type="checkbox" class="chk" id="sAuto"> Fill in missing files automatically after each scan</label>
+      <p class="help" style="margin:-12px 0 0">Writes the missing .nfo files and artwork of every title Curator can match with confidence, so new downloads get theirs within one rescan. Titles that need a match picked are left for you. Existing files are never replaced.</p>
       <label>Rescan the library every
         <span class="row-flex"><input type="text" id="sRescan" inputmode="decimal" style="width:72px"> hours</span>
         <span class="help">Picks up files that Sonarr, Radarr or tinyMediaManager add or change. 0 = only at startup and with “Rescan library”. Opening a title always re-reads its folder.</span>
@@ -632,11 +634,12 @@ async function loadSettings() {
   $("#sLang").value = s.language || "";
   $("#sIntros").checked = !!s.auto_intros;
   $("#sRescan").value = s.rescan_hours ?? 6;
+  $("#sAuto").checked = !!s.auto_write;
   $("#sMk").textContent = s.marker_api_key;
   $("#sDirs").innerHTML = `Movies folder: <code>${esc(s.movies_dir)}</code> · TV folder: <code>${esc(s.tv_dir)}</code>`;
 }
 $("#sSave").onclick = async () => {
-  const body = {language: $("#sLang").value, auto_intros: $("#sIntros").checked};
+  const body = {language: $("#sLang").value, auto_intros: $("#sIntros").checked, auto_write: $("#sAuto").checked};
   const hrs = parseFloat($("#sRescan").value);
   if (!Number.isNaN(hrs)) body.rescan_hours = hrs;
   if ($("#sKey").value.trim()) body.tmdb_key = $("#sKey").value.trim();

@@ -268,10 +268,33 @@ def test_marker_sync():
     main.intros = None
 
 
+def test_auto_fill():
+    """Confident titles are queued once; titles needing a person, or with the same gaps as last time, aren't."""
+    main.intros = None
+    while not main.jobs.empty():
+        main.jobs.get()
+    main.job_state["queued"].clear()
+    items = main.index["items"]
+    gap = next(i for i in items if main.missing(items[i]) and items[i]["kind"] == "movie")
+    review = "movie:movies/Shared/Aliens (1986).mkv"
+    main.store["matches"][review] = {"state": "review"}
+    main.store["matches"][gap] = {"tmdb_id": 1, "state": "matched"}
+    main.auto_fill()
+    assert gap in main.job_state["queued"] and review not in main.job_state["queued"]
+    main.job_state["queued"].clear()
+    main.store["matches"][gap]["auto_missing"] = sorted(main.missing(items[gap]))
+    main.auto_fill()
+    assert gap not in main.job_state["queued"]       # same gaps as after the last automatic try
+    main.job_state["queued"].clear()
+    while not main.jobs.empty():
+        main.jobs.get()
+
+
 if __name__ == "__main__":
     test_parsing()
     test_multi_episode_nfos()
     test_nfo_markers()
     test_end_to_end()
     test_marker_sync()
+    test_auto_fill()
     print("ok", tmp)

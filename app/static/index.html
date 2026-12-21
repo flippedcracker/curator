@@ -102,6 +102,14 @@
   .row-flex { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .log { font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); background: var(--bg); border-radius: 6px; padding: 8px 10px; max-height: 220px; overflow: auto; white-space: pre-wrap; }
   .eps td { padding: 3px 8px; font-size: 13px; }
+  /* Long file names wrap inside the panel instead of widening it (dotted names have no spaces to break at). */
+  .eps { width: 100%; table-layout: fixed; }
+  .eps th:nth-child(1), .eps td:nth-child(1) { width: 74px; }
+  .eps th:nth-child(3), .eps th:nth-child(4) { width: 52px; }
+  .eps th:nth-child(5) { width: 140px; }
+  .eps td:nth-child(2) { overflow-wrap: anywhere; }
+  #drawer { overflow-x: hidden; }
+  #drawer .body { overflow-wrap: anywhere; }
   .close { margin-left: auto; font-size: 20px; padding: 0; width: var(--ctl-h); flex: none; }
   .settings { max-width: 640px; display: grid; gap: 18px; }
   .settings label { display: grid; gap: 4px; }

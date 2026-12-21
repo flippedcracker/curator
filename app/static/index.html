@@ -203,6 +203,10 @@
         <span class="help">Used for titles, plots and which posters and logos are preferred.</span>
       </label>
       <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros automatically after writing a show's files</label>
+      <label>Rescan the library every
+        <span class="row-flex"><input type="text" id="sRescan" inputmode="decimal" style="width:72px"> hours</span>
+        <span class="help">Picks up files that Sonarr, Radarr or tinyMediaManager add or change. 0 = only at startup and with “Rescan library”. Opening a title always re-reads its folder.</span>
+      </label>
       <div class="row-flex"><button class="primary" id="sSave">Save</button></div>
       <div>
         <h3 style="margin:8px 0">Marker API</h3>
@@ -365,7 +369,7 @@ $("#rows").addEventListener("click", e => {
     e.target.checked ? selected.add(id) : selected.delete(id);
     tr.classList.toggle("sel", e.target.checked); updateBulk(); return;
   }
-  openItem(id);
+  openItem(id, true);
 });
 $("#selAll").addEventListener("change", e => {
   for (const i of filtered()) e.target.checked ? selected.add(i.id) : selected.delete(i.id);
@@ -406,9 +410,13 @@ function artFig(id, kind, cls, label, has, v) {
   const img = has ? `<img loading="lazy" src="/api/art?id=${encodeURIComponent(id)}&kind=${kind}&w=${cls === "f" ? 520 : 300}&v=${v}" alt="" onerror="this.outerHTML='<div class=none>none</div>'">` : `<div class="none">none</div>`;
   return `<figure class="${cls}" data-kind="${kind}" title="Click to view or replace">${img}${esc(label)}</figure>`;
 }
-async function openItem(id) {
+async function openItem(id, fresh = false) {
   openId = id;
-  const i = await api("/api/item?id=" + encodeURIComponent(id));
+  const i = await api("/api/item?id=" + encodeURIComponent(id) + (fresh ? "&fresh=1" : ""));
+  if (fresh) {  // the re-read may have changed this row's badges
+    const at = lib.items.findIndex(x => x.id === id);
+    if (at >= 0) { lib.items[at] = {...lib.items[at], has: i.has, missing: i.missing, broken_count: i.broken_count}; render(); }
+  }
   if (openId !== id) return;
   $("#dTitle").textContent = i.name;
   $("#dSub").textContent = `${i.kind === "movie" ? "Movie" : "TV show"} · ${i.file}`;
@@ -623,11 +631,14 @@ async function loadSettings() {
   $("#sKey").placeholder = s.tmdb_key_set ? `Saved (${s.tmdb_key_hint})${s.tmdb_key_from_env ? " from TMDB_API_KEY" : ""}. Type to replace.` : "API key (v3) or API Read Access Token";
   $("#sLang").value = s.language || "";
   $("#sIntros").checked = !!s.auto_intros;
+  $("#sRescan").value = s.rescan_hours ?? 6;
   $("#sMk").textContent = s.marker_api_key;
   $("#sDirs").innerHTML = `Movies folder: <code>${esc(s.movies_dir)}</code> · TV folder: <code>${esc(s.tv_dir)}</code>`;
 }
 $("#sSave").onclick = async () => {
   const body = {language: $("#sLang").value, auto_intros: $("#sIntros").checked};
+  const hrs = parseFloat($("#sRescan").value);
+  if (!Number.isNaN(hrs)) body.rescan_hours = hrs;
   if ($("#sKey").value.trim()) body.tmdb_key = $("#sKey").value.trim();
   try { await api("/api/settings", {method: "POST", body}); toast("Saved"); loadSettings(); loadLibrary(); }
   catch (e) { toast(e.message); }

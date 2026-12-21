@@ -39,6 +39,7 @@ DEFAULT_SETTINGS = {
     "language": "en-US",
     "marker_api_key": "",
     "auto_intros": True,   # look for intros after writing a show's files
+    "rescan_hours": 6,     # full library scan every N hours (0 = only at startup and by hand)
 }
 
 lock = threading.RLock()
@@ -344,6 +345,15 @@ def queue_intros(it, force=False):
     return len(by_season)
 
 
+def rescan_timer():
+    """Other tools (Sonarr, Radarr, tinyMediaManager) change the folders too: rescan now and then."""
+    while True:
+        time.sleep(60)
+        hours = float(setting("rescan_hours") or 0)
+        if hours > 0 and not index["scanning"] and time.time() - index["scanned_at"] > hours * 3600:
+            run_scan()
+
+
 # ------------------------------------------------------------------ app
 @asynccontextmanager
 async def lifespan(_app):
@@ -368,6 +378,7 @@ async def lifespan(_app):
         pass
     threading.Thread(target=worker, daemon=True, name="jobs").start()
     threading.Thread(target=run_scan, daemon=True, name="scan").start()
+    threading.Thread(target=rescan_timer, daemon=True, name="rescan-timer").start()
     yield
 
 
@@ -447,8 +458,14 @@ def find(q: str, kind: str = "", limit: int = 500):
 
 
 @app.get("/api/item")
-def item(id: str):
-    return view(get_item(id), full=True)
+def item(id: str, fresh: bool = False):
+    """fresh=1 (when a person opens the details) re-reads this title's folder first, so
+    files other tools added or changed since the last full scan show up in the list too."""
+    it = get_item(id)
+    if fresh and id not in job_state["queued"] and not (job_state["current"] and job_state["current"][1] == id):
+        rescan_item(id)
+        it = get_item(id)
+    return view(it, full=True)
 
 
 @app.post("/api/scan")
@@ -646,6 +663,7 @@ class SettingsIn(BaseModel):
     tmdb_key: str | None = None
     language: str | None = None
     auto_intros: bool | None = None
+    rescan_hours: float | None = None
     new_marker_key: bool = False
 
 
@@ -655,6 +673,7 @@ def settings_view():
     return {"tmdb_key_set": bool(key), "tmdb_key_hint": (key[:4] + "…" + key[-4:]) if len(key) > 10 else "",
             "tmdb_key_from_env": not s.get("tmdb_key") and bool(os.environ.get("TMDB_API_KEY")),
             "language": s.get("language"), "auto_intros": s.get("auto_intros"),
+            "rescan_hours": s.get("rescan_hours", 6),
             "marker_api_key": s.get("marker_api_key"),
             "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR)}
 
@@ -672,6 +691,8 @@ def post_settings(body: SettingsIn):
             s["tmdb_key"] = body.tmdb_key.strip()
         if body.language:
             s["language"] = body.language.strip()
+        if body.rescan_hours is not None:
+            s["rescan_hours"] = max(0.0, body.rescan_hours)
         if body.auto_intros is not None:
             s["auto_intros"] = body.auto_intros
         if body.new_marker_key:

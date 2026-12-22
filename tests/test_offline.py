@@ -62,7 +62,7 @@ class FakeResponse:
     def __init__(self, url): self.url = url
     def __enter__(self): return self
     def __exit__(self, *a): return False
-    def read(self):
+    def read(self, n=-1):
         downloads.append((self.url, self.url.rsplit("/", 1)[-1]))
         return b"\x89PNG\r\n\x1a\n" + b"x" * 2000 if self.url.endswith(".png") else JPEG
 
@@ -548,11 +548,45 @@ def test_lengths():
         runtime.probe = saved
 
 
+def test_own_images():
+    """Images uploaded or linked by hand: JPEG/PNG kept as they are, other formats converted, junk refused."""
+    import io
+    from fastapi import HTTPException
+    from PIL import Image
+    if not main.index["items"]:
+        test_end_to_end()
+    alien = main.get_item("movie:movies/Shared/Alien (1979).mkv")   # shares its folder: <stem>-poster names
+    d = tmp / "movies/movies/Shared"
+
+    def img(fmt, mode="RGB"):
+        b = io.BytesIO()
+        Image.new(mode, (60, 90), (10, 20, 30, 100) if mode == "RGBA" else (10, 20, 30)).save(b, fmt)
+        return b.getvalue()
+
+    main.save_own_image(alien, "poster", img("WEBP"), "uploaded")
+    assert Image.open(d / "Alien (1979)-poster.jpg").format == "JPEG"
+    png = img("PNG")
+    main.save_own_image(alien, "poster", png, "uploaded")   # PNG replaces the JPEG and is kept byte for byte
+    assert (d / "Alien (1979)-poster.png").read_bytes() == png and not (d / "Alien (1979)-poster.jpg").exists()
+    main.save_own_image(alien, "logo", img("WEBP", "RGBA"), "uploaded")
+    logo = Image.open(d / "Alien (1979)-clearlogo.png")
+    assert logo.mode == "RGBA" and logo.getpixel((1, 1))[3] == 100
+    assert "uploaded" in main.store["matches"][alien["id"]]["log"][0]["lines"][0]
+    for bad in (b"not an image" * 200, img("PNG")[:200]):
+        try:
+            main.save_own_image(alien, "fanart", bad, "uploaded")
+            raise AssertionError("junk was saved")
+        except HTTPException as e:
+            assert e.status_code == 400
+    assert not list(d.glob("Alien (1979)-fanart.*"))
+
+
 if __name__ == "__main__":
     test_parsing()
     test_multi_episode_nfos()
     test_nfo_markers()
     test_end_to_end()
+    test_own_images()
     test_marker_sync()
     test_credits_detection()
     test_lengths()

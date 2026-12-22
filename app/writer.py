@@ -14,6 +14,7 @@ not only the name Curator would choose. Every write goes to a
 temporary file first and is then renamed, so a half-written file never appears.
 """
 
+import io
 import logging
 import os
 import re
@@ -22,6 +23,8 @@ import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 from .library import (IMAGE_EXTS, is_image, list_dir, movie_art_names, nfo_ok, season_poster_names,
                       show_art_names)
@@ -69,12 +72,18 @@ def existing_images(folder: Path, names) -> tuple[list, list]:
     return good, broken
 
 
+MAX_IMAGE_BYTES = 40 * 1024 * 1024
+
+
 def fetch(url: str, label: str, log_list: list):
     req = urllib.request.Request(url, headers={"User-Agent": "Curator"})
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
-                data = r.read()
+                data = r.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                log_list.append(f"Skipped {label}: the image is bigger than {MAX_IMAGE_BYTES // 2**20} MB")
+                return None
             break
         except OSError as e:
             if attempt == 2:
@@ -106,6 +115,43 @@ def put_image(url: str, folder: Path, names: list, default: str, replace: bool, 
     data = fetch(url, dest.name, log_list)
     if data is None:
         return False
+    return _save_image(data, ext, folder, names, default, log_list)
+
+
+def normalize_image(data: bytes, logo: bool) -> tuple[bytes, str]:
+    """An image someone uploaded or linked, as bytes players read and the extension to save it with.
+    JPEG and PNG are kept as they are; anything else (WebP, GIF, BMP…) becomes JPEG, or PNG for a
+    logo so its transparency survives. Raises ValueError if it isn't an image."""
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.verify()
+        im = Image.open(io.BytesIO(data))
+        fmt = im.format
+        if fmt == "JPEG":
+            return data, ".jpg"
+        if fmt == "PNG":
+            return data, ".png"
+        im.seek(0)   # first frame of an animated GIF or WebP
+        im = ImageOps.exif_transpose(im)
+        buf = io.BytesIO()
+        if logo:
+            im.convert("RGBA").save(buf, "PNG", optimize=True)
+            return buf.getvalue(), ".png"
+        im.convert("RGB").save(buf, "JPEG", quality=92)
+        return buf.getvalue(), ".jpg"
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as e:
+        raise ValueError("That isn't an image Curator can read") from e
+
+
+def put_image_data(data: bytes, folder: Path, names: list, default: str, logo: bool, log_list: list) -> bool:
+    """Save an uploaded or linked image as this artwork, replacing what is there."""
+    data, ext = normalize_image(data, logo)
+    return _save_image(data, ext, folder, names, default, log_list)
+
+
+def _save_image(data: bytes, ext: str, folder: Path, names: list, default: str, log_list: list) -> bool:
+    good, broken = existing_images(folder, names)
+    dest = good[0].with_suffix(ext) if good else folder / (default + ext)
     _atomic_write(dest, data)
     old = good[0] if good and good[0] != dest else None   # e.g. poster.png replaced by poster.jpg
     for f in broken + ([old] if old else []):

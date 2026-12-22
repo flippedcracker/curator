@@ -15,6 +15,8 @@
     --r: 8px;
   }
   * { box-sizing: border-box; }
+  /* hidden must win over the display: set on buttons and other controls below. */
+  [hidden] { display: none !important; }
   html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
   button, input, select { font: inherit; color: inherit; }
   /* Every button, field and dropdown is the same height, so controls side by side line up. */
@@ -26,7 +28,7 @@
   button:disabled { opacity: .45; cursor: default; }
   button.primary { background: var(--accent); color: #1b1407; border-color: var(--accent); font-weight: 600; }
   button.link { background: none; border: none; color: var(--link); padding: 0; height: auto; display: inline; vertical-align: baseline; }
-  input[type=text], input[type=search], input[type=password], select {
+  input[type=text], input[type=search], input[type=password], input[type=url], select {
     background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 0 10px;
     height: var(--ctl-h); box-sizing: border-box; line-height: normal; vertical-align: middle; }
   select { appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
@@ -152,6 +154,9 @@
   #viewer .nav.prev { left: 16px; } #viewer .nav.next { right: 16px; }
   #viewer .picker { height: 38vh; border-top: 1px solid var(--line); overflow-y: auto; padding: 12px 16px; }
   #viewer .picker[hidden] { display: none; }
+  #viewer .srcrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  #viewer .srcrow input[type=url] { flex: 1; min-width: 200px; max-width: 520px; }
+  #viewer.drop .stage { outline: 3px dashed var(--accent); outline-offset: -12px; }
   #viewer .grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
   #viewer .grid.wide { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
   #viewer .opt { cursor: pointer; border: 2px solid transparent; border-radius: 6px; padding: 3px; text-align: center; font-size: 11px; color: var(--dim); }
@@ -323,7 +328,16 @@
     <button class="close" id="vClose" aria-label="Close">×</button>
   </div>
   <div class="stage" id="vStage"></div>
-  <div class="picker" id="vPicker" hidden></div>
+  <div class="picker" id="vPicker" hidden>
+    <div class="srcrow">
+      <button id="vFile">Upload a file…</button><input type="file" id="vFileIn" accept="image/*" hidden>
+      <span class="sub">or</span>
+      <input type="url" id="vUrlIn" placeholder="Paste an image address (https://…)">
+      <button id="vUrlGo">Preview</button>
+      <span class="sub hide-sm">You can also drop or paste an image here.</span>
+    </div>
+    <div id="vOpts"></div>
+  </div>
 </div>
 <div id="toast"></div>
 
@@ -680,6 +694,7 @@ function openViewer(item, kind) {
 function showCurrent() {
   const {item, kind} = vw;
   vw.preview = null;
+  if (vw.objUrl) { URL.revokeObjectURL(vw.objUrl); vw.objUrl = null; }
   const file = (item.art_files || {})[kind];
   $("#vWhat").textContent = `${item.name} · ${KIND_LABEL(kind)}`;
   $("#vUse").hidden = $("#vBack").hidden = true;
@@ -690,7 +705,7 @@ function showCurrent() {
   $("#vStage").className = "stage" + (kind === "logo" ? " logo" : "");
   $("#vStage").innerHTML = (file ? `<img src="${url}" alt="">` : `<div class="empty">No ${esc(KIND_LABEL(kind).toLowerCase())} yet. Find one below.</div>`) + nav;
   const img = $("#vStage img");
-  if (img) img.onload = () => { $("#vInfo").textContent = `${file} · ${img.naturalWidth}×${img.naturalHeight}`; };
+  if (img) img.onload = () => { if (img.isConnected) $("#vInfo").textContent = `${file} · ${img.naturalWidth}×${img.naturalHeight}`; };
   $("#vStage").querySelector(".prev")?.addEventListener("click", () => step(-1));
   $("#vStage").querySelector(".next")?.addEventListener("click", () => step(1));
   if (!file) findReplacement();
@@ -704,8 +719,8 @@ function step(d) {
 }
 async function findReplacement() {
   const {item, kind} = vw;
-  const pk = $("#vPicker");
-  pk.hidden = false;
+  $("#vPicker").hidden = false;
+  const pk = $("#vOpts");
   const where = item.kind === "artist" ? (kind.startsWith("album") ? "the Cover Art Archive and fanart.tv" : "fanart.tv") : "TMDB";
   pk.innerHTML = `<span class="sub">Looking on ${where}…</span>`;
   try {
@@ -725,22 +740,76 @@ function optLabel(im) {
 }
 function preview(n) {
   const im = vw.list[n];
-  vw.preview = im;
+  showPreview({path: im.path}, im.full, im.source ? `${im.source} option` : `TMDB option · ${im.width}×${im.height} · ${im.lang || "no text"}`);
   $("#vPicker").querySelectorAll(".opt").forEach(o => o.classList.toggle("on", +o.dataset.n === n));
+}
+// choice: {path} from the options list, {file} uploaded from this computer, or {url} typed in.
+function showPreview(choice, src, info) {
+  if (vw.objUrl) { URL.revokeObjectURL(vw.objUrl); vw.objUrl = null; }
+  vw.preview = choice;
+  $("#vPicker").querySelectorAll(".opt.on").forEach(o => o.classList.remove("on"));
   $("#vStage").querySelector("img, .empty")?.remove();
-  $("#vStage").insertAdjacentHTML("afterbegin", `<img src="${esc(im.full)}" alt="">`);
-  $("#vInfo").textContent = im.source ? `${im.source} option` : `TMDB option · ${im.width}×${im.height} · ${im.lang || "no text"}`;
-  $("#vStage img").onload = e => { $("#vInfo").textContent += ` · ${e.target.naturalWidth}×${e.target.naturalHeight}`; };
+  $("#vStage").insertAdjacentHTML("afterbegin", `<img src="${esc(src)}" alt="">`);
+  $("#vInfo").textContent = info;
+  const img = $("#vStage img");
+  img.onload = () => { if (img.isConnected) $("#vInfo").textContent = `${info} · ${img.naturalWidth}×${img.naturalHeight}`; };
+  img.onerror = () => { if (!img.isConnected) return; img.remove(); $("#vStage").insertAdjacentHTML("afterbegin", `<div class="empty">${choice.url
+    ? "No preview: that site won't show the image here. “Use this image” still tries to download it."
+    : "Your browser can't show this file. “Use this image” still tries to save it."}</div>`); };
   $("#vUse").hidden = false;
   $("#vBack").hidden = !(vw.item.art_files || {})[vw.kind];
 }
+function previewFile(file) {
+  if (!vw || !file) return;
+  if (file.type && !file.type.startsWith("image/")) { toast("That isn't an image file"); return; }
+  const src = URL.createObjectURL(file);
+  showPreview({file}, src, `${file.name || "Pasted image"} · ${Math.round(file.size / 1024)} KB`);
+  vw.objUrl = src;
+}
+function previewUrl(url) {
+  url = url.trim();
+  if (!vw || !url) return;
+  if (!/^https?:\/\//i.test(url)) { toast("Give a web address starting with http:// or https://"); return; }
+  showPreview({url}, url, `From ${url.split("/")[2]}`);
+}
+async function sendImage(choice) {
+  const {item, kind} = vw;
+  if (choice.path) return api("/api/set-image", {method: "POST", body: {id: item.id, kind, path: choice.path}});
+  if (choice.url) return api("/api/image-from-url", {method: "POST", body: {id: item.id, kind, url: choice.url}});
+  const type = choice.file.type?.startsWith("image/") ? choice.file.type : "image/unknown";
+  const r = await fetch(`/api/upload-image?id=${encodeURIComponent(item.id)}&kind=${kind}`, {method: "POST", headers: {"Content-Type": type}, body: choice.file});
+  if (r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); throw new Error("signed out"); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `Error ${r.status}`);
+  return data;
+}
+$("#vFile").onclick = () => $("#vFileIn").click();
+$("#vFileIn").onchange = e => { previewFile(e.target.files[0]); e.target.value = ""; };
+$("#vUrlGo").onclick = () => previewUrl($("#vUrlIn").value);
+$("#vUrlIn").onkeydown = e => { if (e.key === "Enter") previewUrl(e.target.value); };
+$("#viewer").addEventListener("dragover", e => { e.preventDefault(); $("#viewer").classList.add("drop"); });
+$("#viewer").addEventListener("dragleave", e => { if (!$("#viewer").contains(e.relatedTarget)) $("#viewer").classList.remove("drop"); });
+$("#viewer").addEventListener("drop", e => {
+  e.preventDefault(); $("#viewer").classList.remove("drop");
+  const f = e.dataTransfer.files[0];
+  if (f) return previewFile(f);
+  const u = (e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain")).split("\n")[0];
+  if (u) { $("#vUrlIn").value = u.trim(); previewUrl(u); }
+});
+document.addEventListener("paste", e => {
+  if (!vw || e.target === $("#vUrlIn")) return;
+  const f = [...(e.clipboardData?.files || [])].find(x => x.type.startsWith("image/"));
+  if (f) { e.preventDefault(); previewFile(f); return; }
+  const t = e.clipboardData?.getData("text/plain")?.trim();
+  if (t && /^https?:\/\//i.test(t)) { $("#vUrlIn").value = t; previewUrl(t); }
+});
 $("#vUse").onclick = async () => {
   if (!vw?.preview) return;
   const had = (vw.item.art_files || {})[vw.kind];
   if (had && !confirm(`Replace ${had} with this image?`)) return;
   $("#vUse").disabled = true;
   try {
-    vw.item = await api("/api/set-image", {method: "POST", body: {id: vw.item.id, kind: vw.kind, path: vw.preview.path}});
+    vw.item = await sendImage(vw.preview);
     vw.stamp = Date.now();
     toast(`${KIND_LABEL(vw.kind)} saved`);
     showCurrent();
@@ -750,7 +819,7 @@ $("#vUse").onclick = async () => {
 };
 $("#vBack").onclick = () => showCurrent();
 $("#vFind").onclick = () => findReplacement();
-function closeViewer() { vw = null; $("#viewer").hidden = true; $("#vStage").innerHTML = ""; }
+function closeViewer() { if (vw?.objUrl) URL.revokeObjectURL(vw.objUrl); vw = null; $("#vUrlIn").value = ""; $("#viewer").hidden = true; $("#vStage").innerHTML = ""; }
 $("#vClose").onclick = closeViewer;
 $("#vStage").addEventListener("click", e => { if (e.target.id === "vStage") closeViewer(); });
 

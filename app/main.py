@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from PIL import Image, ImageOps
 from pydantic import BaseModel
@@ -903,30 +904,89 @@ def set_image(body: SetImage):
         return set_music_image(it, body)
     if not valid_kind(it, body.kind) or not body.path.startswith("/") or "/" in body.path[1:] or ".." in body.path:
         raise HTTPException(400, "Bad request")
-    k = body.kind
-    if it["kind"] == "show":
-        folder = TV_DIR / it["file"]
-        if k.startswith("season"):
-            names = library.season_poster_names(int(k[6:]))
-            default = names[0]
-        else:
-            names, default = library.show_art_names()[k], {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}[k]
-    else:
-        video = MOVIES_DIR / it["file"]
-        folder = video.parent
-        names = library.movie_art_names(video.stem, it["own_folder"])[k]
-        base = {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}[k]
-        default = base if it["own_folder"] else f"{video.stem}-{base}"
+    folder, names, default = art_target(it, body.kind)
     out = []
     if not writer.put_image(tmdb_image(body.path), folder, names, default, True, out):
         raise HTTPException(502, "; ".join(out) or "Couldn't save the image")
-    m = match_of(body.id)
-    set_match(body.id, written_at=time.time(),
-              log=([{"t": time.time(), "lines": out}] + (m.get("log") or []))[:10])
+    return image_saved(it, out)
+
+
+def art_target(it, kind):
+    """Where one artwork slot lives: (folder, every file name that counts as it, the name to save a new one as)."""
+    if it["kind"] == "artist":
+        if kind.startswith("album"):
+            return MUSIC_DIR / it["albums"][int(kind[5:])]["path"], music.COVER_NAMES, music.COVER_DEFAULT
+        return MUSIC_DIR / it["file"], music.ARTIST_ART[kind], music.ARTIST_DEFAULT[kind]
+    if it["kind"] == "show":
+        folder = TV_DIR / it["file"]
+        if kind.startswith("season"):
+            names = library.season_poster_names(int(kind[6:]))
+            return folder, names, names[0]
+        return folder, library.show_art_names()[kind], {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}[kind]
+    video = MOVIES_DIR / it["file"]
+    base = {"poster": "poster", "fanart": "fanart", "logo": "clearlogo"}[kind]
+    return (video.parent, library.movie_art_names(video.stem, it["own_folder"])[kind],
+            base if it["own_folder"] else f"{video.stem}-{base}")
+
+
+def image_saved(it, out):
+    m = match_of(it["id"])
+    set_match(it["id"], written_at=time.time(), log=([{"t": time.time(), "lines": out}] + (m.get("log") or []))[:10])
     save_store()
-    note(f"{it['name']}: {out[0]}", body.id)
-    rescan_item(body.id)
-    return view(get_item(body.id), full=True)
+    note(f"{it['name']}: {out[0]}", it["id"])
+    rescan_item(it["id"])
+    return view(get_item(it["id"]), full=True)
+
+
+def save_own_image(it, kind, data: bytes, how: str):
+    """Save an image someone uploaded or linked as this artwork, replacing what is there."""
+    if not valid_kind(it, kind):
+        raise HTTPException(400, "Unknown artwork")
+    folder, names, default = art_target(it, kind)
+    out = []
+    try:
+        writer.put_image_data(data, folder, names, default, kind == "logo", out)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    out[0] += f" ({how})"
+    return image_saved(it, out)
+
+
+@app.post("/api/upload-image")
+async def upload_image(request: Request, id: str, kind: str):
+    """The image file itself is the request body. Its Content-Type must be image/*: a cross-site
+    form can't send that without the browser asking first, so other sites can't post here."""
+    if not request.headers.get("content-type", "").startswith("image/"):
+        raise HTTPException(415, "Send an image file")
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > writer.MAX_IMAGE_BYTES:
+            raise HTTPException(413, f"The image is bigger than {writer.MAX_IMAGE_BYTES // 2**20} MB")
+    if not data:
+        raise HTTPException(400, "The file is empty")
+    return await run_in_threadpool(save_own_image, get_item(id), kind, bytes(data), "uploaded")
+
+
+class ImageUrl(BaseModel):
+    id: str
+    kind: str
+    url: str
+
+
+@app.post("/api/image-from-url")
+def image_from_url(body: ImageUrl):
+    url = body.url.strip()
+    if not re.match(r"https?://[^\s/]+", url, re.I):
+        raise HTTPException(400, "Give a web address starting with http:// or https://")
+    it = get_item(body.id)
+    if not valid_kind(it, body.kind):
+        raise HTTPException(400, "Unknown artwork")
+    out = []
+    data = writer.fetch(url, "the image", out)
+    if data is None:
+        raise HTTPException(400, out[0] if out else "Couldn't download the image")
+    return save_own_image(it, body.kind, data, "from " + url.split("/")[2])
 
 
 def set_music_image(it, body):
@@ -938,19 +998,11 @@ def set_music_image(it, body):
         raise HTTPException(400, str(e))
     if body.path not in offered:   # only download what the picker showed
         raise HTTPException(400, "That image isn't one of the options")
-    if body.kind.startswith("album"):
-        folder, names, default = MUSIC_DIR / it["albums"][int(body.kind[5:])]["path"], music.COVER_NAMES, music.COVER_DEFAULT
-    else:
-        folder, names, default = MUSIC_DIR / it["file"], music.ARTIST_ART[body.kind], music.ARTIST_DEFAULT[body.kind]
+    folder, names, default = art_target(it, body.kind)
     out = []
     if not writer.put_image(body.path, folder, names, default, True, out):
         raise HTTPException(502, "; ".join(out) or "Couldn't save the image")
-    m = match_of(it["id"])
-    set_match(it["id"], written_at=time.time(), log=([{"t": time.time(), "lines": out}] + (m.get("log") or []))[:10])
-    save_store()
-    note(f"{it['name']}: {out[0]}", it["id"])
-    rescan_item(it["id"])
-    return view(get_item(it["id"]), full=True)
+    return image_saved(it, out)
 
 
 # ------------------------------------------------------------------ settings

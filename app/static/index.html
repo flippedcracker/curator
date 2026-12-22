@@ -73,6 +73,23 @@
   .state-review { color: var(--warn); }
   .state-error { color: var(--bad); }
   .more { margin: 14px 0; text-align: center; }
+  .counts button.link { font-size: 13px; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; } .seg button:first-child { border-radius: 6px 0 0 6px; } .seg button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+  .seg button.on { background: #2f343e; border-color: #4a515d; }
+  #size { width: 110px; accent-color: var(--accent); }
+  /* Poster grid: the same items as the list, as big posters. */
+  .pgrid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(var(--card, 180px), 1fr)); }
+  .card { position: relative; cursor: pointer; border-radius: 6px; padding: 4px; border: 2px solid transparent; min-width: 0; }
+  .card:hover { border-color: #4a515d; }
+  .card.sel { border-color: var(--accent); background: #211e17; }
+  .card .pimg { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block; border-radius: 4px; background: var(--panel2); }
+  .card.sq .pimg { aspect-ratio: 1; }
+  .card .pimg.none { font-size: 12px; }
+  .card .chk { position: absolute; top: 10px; left: 10px; }
+  .card .name { margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .miss { font-size: 12px; color: var(--bad); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .miss.ok { color: var(--ok); }
   /* details drawer */
   #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100vw); background: var(--panel);
             border-left: 1px solid var(--line); overflow-y: auto; transform: translateX(100%); transition: transform .18s ease; z-index: 10; }
@@ -194,6 +211,8 @@
         <option value="complete">Complete</option>
         <option value="error">Errors</option>
       </select>
+      <span class="seg" id="viewSeg"><button data-view="list">List</button><button data-view="grid">Posters</button></span>
+      <input type="range" id="size" min="120" max="360" step="10" title="Poster size">
       <span class="counts" id="counts"></span>
     </div>
     <div class="bulk">
@@ -205,7 +224,8 @@
       <button id="bIntros" disabled hidden title="Find intro and end-credits markers for every season of the selected shows">Detect intros &amp; credits</button>
     </div>
     </div>
-    <table>
+    <div class="pgrid" id="grid" hidden></div>
+    <table id="listTable">
       <thead><tr>
         <th style="width:28px"></th><th style="width:44px"></th><th>Title</th><th class="hide-sm">Category</th>
         <th>Files</th><th class="hide-sm">Match</th>
@@ -312,6 +332,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const fmtT = s => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = String(s % 60).padStart(2, "0");
   return h ? `${h}:${String(m).padStart(2, "0")}:${x}` : `${m}:${x}`; };
 let lib = {items: []}, tab = "movie", selected = new Set(), limit = 300, openId = null, lastStamp = "";
+let view = localStorage.getItem("curator.view") || "list", cardW = +localStorage.getItem("curator.card") || 180;
 
 async function api(path, opts = {}) {
   const r = await fetch(path, {headers: {"Content-Type": "application/json"}, ...opts,
@@ -402,12 +423,37 @@ function rowHtml(i) {
     <td>${filesCell(i)}</td>
     <td class="hide-sm">${matchCell(i)}</td></tr>`;
 }
+function cardHtml(i) {
+  const sq = i.kind === "artist", tk = sq ? i.thumb : (i.has.poster ? "poster" : null);
+  const v = tk ? `<img class="pimg" loading="lazy" src="/api/art?id=${encodeURIComponent(i.id)}&kind=${tk}&w=400&v=${i.match?.written_at||0}" alt="" onerror="this.outerHTML='<div class=&quot;pimg none&quot;>broken</div>'">`
+               : `<div class="pimg none">no ${sq ? "photo" : "poster"}</div>`;
+  const yr = i.match?.year || i.guess_year;
+  const miss = i.missing.length ? `<div class="miss" title="Missing: ${esc(i.missing.join(", "))}">Missing ${esc(i.missing.join(", "))}</div>`
+                                : `<div class="miss ok">Complete</div>`;
+  return `<div class="card${sq ? " sq" : ""}${selected.has(i.id) ? " sel" : ""}" data-id="${esc(i.id)}">
+    <input type="checkbox" class="chk" ${selected.has(i.id) ? "checked" : ""}>${v}
+    <div class="name" title="${esc(i.name)}">${esc(i.name)}</div><div class="sub">${yr ? esc(yr) : "&nbsp;"}</div>${miss}</div>`;
+}
 function render() {
   const list = filtered();
   const all = itemsOfTab();
-  $("#counts").textContent = `${list.length} of ${all.length} ${{movie: "movies", show: "shows", artist: "artists"}[tab]} · ${all.filter(i => i.missing.length).length} missing something`;
-  $("#rows").innerHTML = list.slice(0, limit).map(rowHtml).join("") ||
-    `<tr><td colspan="6" class="sub" style="padding:24px 8px">${lib.scanning ? "Scanning the library…" : (lib.roots && !lib.roots[{movie: "movies", show: "tv", artist: "music"}[tab]]) ? "This library folder isn't mounted." : "Nothing matches."}</td></tr>`;
+  const nMiss = all.filter(i => i.missing.length).length, onMiss = $("#filter").value === "missing";
+  $("#counts").innerHTML = `${list.length} of ${all.length} ${{movie: "movies", show: "shows", artist: "artists"}[tab]} · ` +
+    (onMiss ? `${nMiss} missing something · <button class="link" data-show="">Show everything</button>`
+            : nMiss ? `<button class="link" data-show="missing" title="Show only these">${nMiss} missing something</button>` : "nothing missing");
+  const empty = lib.scanning ? "Scanning the library…" : (lib.roots && !lib.roots[{movie: "movies", show: "tv", artist: "music"}[tab]]) ? "This library folder isn't mounted." : "Nothing matches.";
+  const grid = view === "grid";
+  $("#grid").hidden = !grid; $("#listTable").hidden = grid;
+  $("#size").hidden = !grid;
+  document.querySelectorAll("#viewSeg button").forEach(b => b.classList.toggle("on", b.dataset.view === view));
+  if (grid) {
+    $("#rows").innerHTML = "";
+    $("#grid").innerHTML = list.slice(0, limit).map(cardHtml).join("") || `<div class="sub" style="padding:24px 8px">${empty}</div>`;
+  } else {
+    $("#grid").innerHTML = "";
+    $("#rows").innerHTML = list.slice(0, limit).map(rowHtml).join("") ||
+      `<tr><td colspan="6" class="sub" style="padding:24px 8px">${empty}</td></tr>`;
+  }
   $("#more").hidden = list.length <= limit;
   updateBulk();
 }
@@ -428,6 +474,29 @@ $("#rows").addEventListener("click", e => {
     tr.classList.toggle("sel", e.target.checked); updateBulk(); return;
   }
   openItem(id, true);
+});
+$("#grid").addEventListener("click", e => {
+  const c = e.target.closest(".card"); if (!c) return;
+  const id = c.dataset.id;
+  if (e.target.matches("input.chk")) {
+    e.target.checked ? selected.add(id) : selected.delete(id);
+    c.classList.toggle("sel", e.target.checked); updateBulk(); return;
+  }
+  openItem(id, true);
+});
+$("#counts").addEventListener("click", e => {
+  const b = e.target.closest("button[data-show]"); if (!b) return;
+  $("#filter").value = b.dataset.show; limit = 300; render();
+});
+$("#viewSeg").addEventListener("click", e => {
+  const b = e.target.closest("button[data-view]"); if (!b) return;
+  view = b.dataset.view; localStorage.setItem("curator.view", view); render();
+});
+$("#size").value = cardW;
+document.documentElement.style.setProperty("--card", cardW + "px");
+$("#size").addEventListener("input", e => {
+  cardW = +e.target.value; localStorage.setItem("curator.card", cardW);
+  document.documentElement.style.setProperty("--card", cardW + "px");
 });
 $("#selAll").addEventListener("change", e => {
   for (const i of filtered()) e.target.checked ? selected.add(i.id) : selected.delete(i.id);

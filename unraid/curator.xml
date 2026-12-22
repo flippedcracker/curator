@@ -13,7 +13,7 @@
   <Category>MediaServer:Video Tools:</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/flippedcracker/curator/main/unraid/curator.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/flippedcracker/curator/main/app/static/favicon.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/flippedcracker/curator/main/app/static/icon-512.png</Icon>
   <ExtraParams/>
   <PostArgs/>
   <CPUset/>

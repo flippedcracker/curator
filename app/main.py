@@ -588,7 +588,8 @@ async def lifespan(_app):
 
 app = FastAPI(title="Curator", lifespan=lifespan)
 app.include_router(auth.router)
-OPEN_PATHS = {"/login", "/api/me", "/api/logout", "/manifest.webmanifest", "/favicon.svg", "/tmdb.svg"}
+OPEN_PATHS = {"/login", "/api/me", "/api/logout", "/manifest.webmanifest", "/favicon.svg", "/tmdb.svg",
+              *(f"/{n}" for n in ("apple-touch-icon.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png"))}
 
 
 def marker_key_ok(request: Request) -> bool:
@@ -616,6 +617,14 @@ def page():
 @app.get("/favicon.svg")
 def favicon():
     return FileResponse(STATIC / "favicon.svg", media_type="image/svg+xml")
+
+
+# App icons for home screens (iOS and Android want PNGs; the browser tab uses favicon.svg).
+@app.get("/{name}.png", include_in_schema=False)
+def app_icon(name: str):
+    if name not in ("apple-touch-icon", "icon-192", "icon-512", "icon-maskable-512"):
+        raise HTTPException(404)
+    return FileResponse(STATIC / f"{name}.png", media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/tmdb.svg")
@@ -1043,5 +1052,9 @@ def markers_all():
 def manifest():
     return Response(json.dumps({"name": "Curator", "short_name": "Curator", "start_url": "/", "display": "standalone",
                                 "background_color": "#14161a", "theme_color": "#14161a",
-                                "icons": [{"src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}),
+                                "icons": [{"src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml"},
+                                          {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                                          {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+                                          {"src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png",
+                                           "purpose": "maskable"}]}),
                     media_type="application/manifest+json")

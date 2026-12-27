@@ -473,7 +473,8 @@ class WordFilter:
             else:
                 text = self._ffmpeg_subs(["-i", str(p)])
         elif key.startswith("embedded:"):
-            text = self._ffmpeg_subs(["-i", str(f), "-map", f"0:{int(key.split(':')[1])}"])
+            dur = (self.probe(it) or {}).get("duration")
+            text = self._ffmpeg_subs(["-i", str(f), "-map", f"0:{int(key.split(':')[1])}"], dur)
         else:
             raise ValueError("Unknown subtitle source")
         cues = parse_subs(text)
@@ -484,13 +485,36 @@ class WordFilter:
                                       "version": old.get("version", 0) + 1, "loaded_at": time.time()})
         return cues
 
-    def _ffmpeg_subs(self, args):
+    def _ffmpeg_subs(self, args, duration=None):
+        """Subtitles as SRT text. An embedded track means reading through the whole movie file, so with the
+        movie's length, ffmpeg's position (it reports how far into the movie it has read) is shown as progress."""
         with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "s.srt"
-            r = subprocess.run(NICE + ["ffmpeg", "-loglevel", "error", "-nostdin", "-y", *args, "-c:s", "srt", str(out)],
-                               capture_output=True, text=True, timeout=3600)
-            if r.returncode or not out.exists():
-                raise ValueError("ffmpeg couldn't read those subtitles: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+            out, err = Path(td) / "s.srt", Path(td) / "err.txt"
+            with open(err, "w") as ef:
+                proc = subprocess.Popen(NICE + ["ffmpeg", "-loglevel", "error", "-nostdin", "-y", *args, "-c:s", "srt",
+                                                "-progress", "pipe:1", "-nostats", str(out)],
+                                        stdout=subprocess.PIPE, stderr=ef, text=True)
+                t0 = time.time()
+                try:
+                    for line in proc.stdout:
+                        if duration and line.startswith("out_time_us=") and self.current:
+                            try:
+                                at = int(line.split("=", 1)[1]) / 1e6
+                            except ValueError:
+                                continue
+                            frac = max(0.0, min(1.0, at / duration))
+                            spent = time.time() - t0
+                            self.current.update(unit="%", total=100, done=int(frac * 100),
+                                                eta=round(spent * (1 - frac) / frac) if frac > 0.02 and spent > 5 else None)
+                    proc.wait(timeout=3600)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise ValueError("Reading the subtitles took over an hour")
+            if proc.returncode or not out.exists():
+                msg = err.read_text(errors="replace").strip().splitlines() or ["?"]
+                raise ValueError("ffmpeg couldn't read those subtitles: " + msg[-1])
+            if self.current:
+                self.current.update(unit=None, total=0, done=0, eta=None)
             return read_text(out)
 
     def save_cues(self, item_id, cues):

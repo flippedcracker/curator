@@ -208,7 +208,8 @@ function wfRenderTop() {
   } else s += `<p class="state-review" style="margin:0 0 8px">No English subtitles for this file.</p>`;
   s += `<div class="row-flex" style="margin-top:8px"><button id="wfBazarr">Ask Bazarr to look for subtitles</button>
         <button class="link" id="wfRecheck">Look for new subtitle files</button></div>`;
-  if (job?.action === "load") s += `<p class="sub">Reading subtitles… an embedded track means reading through the whole file, which can take a minute or two.</p>`;
+  const reading = job && (job.action === "load" || job.step === "Reading subtitles");
+  if (reading) s += `<p class="sub" style="margin-bottom:0"><span id="wfLoadProg">${wfProgText(job)}</span><br>An embedded track means reading through the whole movie file.</p>`;
   $("#wfSubsCard").innerHTML = s;
 
   // Words to mute
@@ -306,8 +307,12 @@ function wfRowItem(tr) {
   return tr.dataset.kind === "word" ? all.find(m => m.kind === "word" && m.index === +tr.dataset.i)
     : all.find(m => m.kind === "other" && m.key === tr.dataset.key);
 }
+function wfEta(s) { return s == null ? "" : s < 60 ? ` · about ${Math.max(5, Math.round(s / 5) * 5)} s left` : ` · about ${Math.round(s / 60)} min left`; }
 function wfProgText(job) {
-  return job.queued ? "Queued…" : `${esc(job.step || "Working")}${job.total ? ` · line ${job.done} of ${job.total}` : ""}…`;
+  if (job.queued) return "Queued…";
+  if (job.unit === "%") return `<progress max="100" value="${job.done}"></progress> ${esc(job.step || "Working")} · ${job.done}%${wfEta(job.eta)}`;
+  if (job.total) return `<progress max="${job.total}" value="${job.done}"></progress> ${esc(job.step || "Working")} · line ${job.done} of ${job.total}`;
+  return `${esc(job.step || "Working")}…`;
 }
 
 // Actions in the top cards
@@ -450,6 +455,8 @@ function wfPoll(s) {
   if (wf.openId) {
     const cur = w.current?.id === wf.openId ? w.current : null;
     if (cur && $("#wfProg")) $("#wfProg").innerHTML = wfProgText(cur);
+    if (cur && $("#wfLoadProg")) $("#wfLoadProg").innerHTML = wfProgText(cur);
+    if (cur && !$("#wfLoadProg") && cur.step === "Reading subtitles") wfOpen(wf.openId);
     if (changed) wfOpen(wf.openId);
   } else if (changed || (w.probe?.running && Date.now() - (wf.listAt || 0) > 15000) || (wf.probing && !w.probe?.running)) {
     wf.listAt = Date.now(); wfLoadList();
@@ -458,7 +465,8 @@ function wfPoll(s) {
 }
 function wfStatusText(s) {
   const w = s.wf; if (!w) return "";
-  if (w.current) return `Word filter · ${w.current.step || "working"}${w.current.total ? ` ${w.current.done}/${w.current.total}` : ""}${w.queued ? ` · ${w.queued} queued` : ""}`;
+  const c = w.current;
+  if (c) return `Word filter · ${c.step || "working"}${c.unit === "%" ? ` ${c.done}%` : c.total ? ` ${c.done}/${c.total}` : ""}${w.queued ? ` · ${w.queued} queued` : ""}`;
   if (w.probe?.running) return `Checking subtitles · ${w.probe.done}/${w.probe.total}`;
   return "";
 }

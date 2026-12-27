@@ -214,6 +214,10 @@ TAG_RX = re.compile(r"[\[(]([^\])]{1,60})[\])]")
 HINT_GAP = 45        # hits closer than this (seconds) are one scene
 HINT_MIN = 3         # a scene needs this much weight to be listed
 HINT_PAD = 15        # seconds added before and after a scene's lines
+FRAME_JOBS = threading.BoundedSemaphore(2)   # frame and cut reads at once: a strip asks for 21 frames together
+FRAME_TIMEOUT = 30
+SLOW_FILE = ("This file can't jump to a time quickly (its index is damaged or missing), so each frame would take "
+             "minutes. Copying its tracks into a new file (a remux, no re-encoding) repairs it.")
 
 
 def scene_hints(cues):
@@ -350,6 +354,7 @@ class WordFilter:
         self.models_dir = Path(os.environ.get("WHISPER_MODELS_DIR") or cache_dir / "whisper")
         self.probe_file = cache_dir / "wordfilter-probe.json"
         self.frames_dir = cache_dir / "frames"
+        self._slow = set()                   # (path, mtime) of files whose frames timed out: see SLOW_FILE
         self.setting, self.note = setting, note
         self.movie_items = movie_items       # () -> [movie item]
         self.movie_meta = movie_meta         # item -> {"title", "year", "imdb"}
@@ -1102,9 +1107,9 @@ class WordFilter:
         out = self.frames_dir / f"{key}.jpg"
         if out.exists():
             return out.read_bytes()
-        r = subprocess.run(NICE + ["ffmpeg", "-loglevel", "error", "-nostdin", "-ss", f"{max(0.0, t):.3f}", "-i", str(f),
-                                   "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "5", "-f", "image2",
-                                   "-c:v", "mjpeg", "pipe:1"], capture_output=True, timeout=60)
+        r = self._ffmpeg_read(f, ["ffmpeg", "-loglevel", "error", "-nostdin", "-ss", f"{max(0.0, t):.3f}", "-i", str(f),
+                                  "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "5", "-f", "image2",
+                                  "-c:v", "mjpeg", "pipe:1"], FRAME_TIMEOUT)
         if r.returncode or not r.stdout:
             raise ValueError("ffmpeg couldn't read a frame there")
         self.frames_dir.mkdir(parents=True, exist_ok=True)
@@ -1113,6 +1118,26 @@ class WordFilter:
         tmp.replace(out)
         self._prune_frames()
         return r.stdout
+
+    def _ffmpeg_read(self, f: Path, cmd, timeout, text=False):
+        """Run ffmpeg on part of a movie, a couple at a time. A file that times out is remembered, so the
+        rest of a frame strip fails at once with the reason instead of each frame waiting it out."""
+        key = (str(f), f.stat().st_mtime_ns)
+        if key in self._slow:
+            raise ValueError(SLOW_FILE)
+        if not FRAME_JOBS.acquire(timeout=120):
+            raise ValueError("Curator is busy reading other frames; try again in a minute")
+        try:
+            if key in self._slow:            # found out while this one waited its turn
+                raise ValueError(SLOW_FILE)
+            try:
+                return subprocess.run(NICE + cmd, capture_output=True, text=text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._slow.add(key)
+                log.warning("Frames time out for %s", f)
+                raise ValueError(SLOW_FILE)
+        finally:
+            FRAME_JOBS.release()
 
     def _prune_frames(self, keep=3000):
         try:
@@ -1128,10 +1153,11 @@ class WordFilter:
         t1 = min(t1, t0 + 20)
         if t1 <= t0:
             return []
-        r = subprocess.run(NICE + ["ffmpeg", "-nostdin", "-hide_banner", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}",
-                                   "-i", str(self.video(it)), "-map", "0:v:0", "-an",
-                                   "-vf", "scale=320:-2,select='gt(scene,0.3)',showinfo", "-f", "null", "-"],
-                           capture_output=True, text=True, timeout=120)
+        f = self.video(it)
+        r = self._ffmpeg_read(f, ["ffmpeg", "-nostdin", "-hide_banner", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}",
+                                  "-i", str(f), "-map", "0:v:0", "-an",
+                                  "-vf", "scale=320:-2,select='gt(scene,0.3)',showinfo", "-f", "null", "-"],
+                              90, text=True)
         cuts = [round(t0 + float(m.group(1)), 3) for m in re.finditer(r"pts_time:\s*([0-9.]+)", r.stderr or "")]
         return sorted(set(cuts))
 

@@ -353,7 +353,22 @@ function wfHintHtml(x) {
 }
 function wfFrames(ts, cls) {
   return ts.filter(t => t >= 0).map(t => `<figure class="wffr ${cls(t)}" data-t="${t.toFixed(3)}">
-    <img loading="lazy" alt="" src="/api/wf/frame?id=${encodeURIComponent(wf.d.row.id)}&t=${t.toFixed(3)}&w=320"><figcaption>${wfT(t)}</figcaption></figure>`).join("");
+    <img loading="lazy" alt="" onerror="wfFrameErr(this)" src="/api/wf/frame?id=${encodeURIComponent(wf.d.row.id)}&t=${t.toFixed(3)}&w=320"><figcaption>${wfT(t)}</figcaption></figure>`).join("");
+}
+// A frame that couldn't be read: say so in its place, and once per strip ask the server why.
+async function wfFrameErr(img) {
+  const url = img.src;
+  img.outerHTML = `<div class="wffr-err">couldn't read</div>`;
+  const note = $("#wfFrameNote");
+  if (!note || note.dataset.asked) return;
+  note.dataset.asked = "1";
+  try {
+    const r = await fetch(url);
+    if (r.ok) return;
+    const d = await r.json().catch(() => ({}));
+    note.textContent = d.detail || `Couldn't read frames (error ${r.status}).`;
+    note.hidden = false;
+  } catch { /* offline: the placeholders say enough */ }
 }
 function wfSkipEditor(ed) {
   const x = ed.draft, sp = x.spans[0], step = wf.frameStep || 1, cats = [...wf.d.skip_cats];
@@ -375,6 +390,7 @@ function wfSkipEditor(ed) {
       <select id="wfSkCh"><option value="both" ${sp[2] !== "audio" ? "selected" : ""}>Skip the scene</option><option value="audio" ${sp[2] === "audio" ? "selected" : ""}>Mute the sound only</option></select>
       <input type="text" id="wfSkNote" placeholder="What happens (a note for later)" value="${esc(sp[3] || "")}" style="flex:1;min-width:200px"></div>
     ${x.spans.length > 1 ? `<p class="sub" style="margin:0">Also filed as ${x.spans.slice(1).map(z => esc(wfCatLabel(z[0]))).join(", ")} (kept).</p>` : ""}
+    <p class="state-review" id="wfFrameNote" style="margin:0" hidden></p>
     <div class="wfstrip-h">Start · click the first frame to skip <span id="wfCutsS"></span></div>
     <div class="wfstrip" data-edge="s">${wfFrames(around(x.start), t => t >= x.start && t < x.end ? "in" : "")}</div>
     <div class="wfstrip-h">Inside the skip</div>

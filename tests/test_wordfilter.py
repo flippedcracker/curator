@@ -301,6 +301,32 @@ def test_scenes():
     cuts = wf.shots({**ITEM, "file": "movies/Test (2020)/Cut (2020).mkv"}, 1.0, 5.0)
     assert len(cuts) == 1 and abs(cuts[0] - 3.0) < 0.1, cuts
 
+    # A file whose frames time out (a damaged index): remembered, so the rest of a strip fails at once.
+    calls = []
+    real = wfm.subprocess.run
+
+    def slow_run(cmd, **kw):
+        calls.append(cmd)
+        raise wfm.subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+    wfm.subprocess.run = slow_run
+    try:
+        for t in (5.0, 6.0):
+            try:
+                wf.frame(ITEM, t, 160)
+                raise AssertionError("a timed-out frame came back")
+            except ValueError as e:
+                assert "index" in str(e)
+        assert len(calls) == 1, calls                       # the second frame didn't run ffmpeg
+        try:
+            wf.shots(ITEM, 1.0, 5.0)
+            raise AssertionError("cuts were read from a slow file")
+        except ValueError:
+            pass
+        assert len(calls) == 1
+    finally:
+        wfm.subprocess.run = real
+    assert wf.frame({**ITEM, "file": "movies/Test (2020)/Cut (2020).mkv"}, 1.0, 160)[:3] == b"\xff\xd8\xff"   # other files still work
+
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

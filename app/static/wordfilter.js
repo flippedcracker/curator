@@ -351,10 +351,62 @@ function wfHintHtml(x) {
       <button class="wfhdis">${x.dismissed ? "Bring back" : "Not a scene"}</button></div>
     <div class="sub">${x.lines.map(l => `<span class="mono">${wfT(l[0])}</span> ${wfMark(l[1], l[2])}`).join("<br>")}${x.more ? `<br>…and ${x.more} more line(s)` : ""}</div></div>`;
 }
-function wfFrames(ts, cls) {
-  return ts.filter(t => t >= 0).map(t => `<figure class="wffr ${cls(t)}" data-t="${t.toFixed(3)}">
-    <img loading="lazy" alt="" onerror="wfFrameErr(this)" src="/api/wf/frame?id=${encodeURIComponent(wf.d.row.id)}&t=${t.toFixed(3)}&w=320"><figcaption>${wfT(t)}</figcaption></figure>`).join("");
+// edge: "s" or "e" for the strips around the start and end, which get a link to move that edge to the frame.
+function wfFrames(ts, cls, edge) {
+  const set = edge === "s" ? "start here" : edge === "e" ? "show from here" : "";
+  return ts.filter(t => t >= 0).map(t => `<figure class="wffr ${cls(t)}" data-t="${t.toFixed(3)}" title="Click to zoom in">
+    <img loading="lazy" alt="" onerror="wfFrameErr(this)" src="${wfFrameUrl(t, 320)}"><figcaption>${wfT(t)}${set
+      ? ` · <button class="link wfset" data-edge="${edge}">${set}</button>` : ""}</figcaption></figure>`).join("");
 }
+const wfFrameUrl = (t, w) => `/api/wf/frame?id=${encodeURIComponent(wf.d.row.id)}&t=${Math.max(0, t).toFixed(3)}&w=${w}`;
+
+// ------------------------------------------------------------ zoomed frame
+// One frame large, stepping through the movie; the skip's edges can be moved from here.
+function wfZoom(t) {
+  wf.zoom = {t};
+  $("#wfZoom").hidden = false;
+  wfZoomShow();
+}
+function wfZoomShow() {
+  const z = wf.zoom, x = wf.skipEdit?.draft, step = wf.frameStep || 1;
+  const t = z.t = Math.max(0, +z.t.toFixed(3));
+  const img = $("#wfZImg");
+  img.classList.toggle("bright", !!wf.zoomBright);
+  $("#wfZErr").hidden = true; img.hidden = false;
+  img.onerror = () => { img.hidden = true; $("#wfZErr").hidden = false; };
+  img.src = wfFrameUrl(t, 1280);
+  for (const n of [t + step, t - step]) if (n >= 0) new Image().src = wfFrameUrl(n, 1280);   // ready for the next step
+  const inside = x && t >= x.start && t < x.end;
+  $("#wfZT").innerHTML = `${wfT(t)}${x ? ` <span class="b ${inside ? "no" : "ok"}">${inside ? "skipped" : "shown"}</span>` : ""}`;
+  $("#wfZStep").textContent = `← → move ${step} s · with Shift ${+(step * 5).toFixed(2)} s · Esc closes`;
+  $("#wfZStart").hidden = $("#wfZEnd").hidden = !x;
+}
+function wfZoomStep(k) { wf.zoom.t += k * (wf.frameStep || 1); wfZoomShow(); }
+function wfZoomClose() { wf.zoom = null; $("#wfZoom").hidden = true; $("#wfZImg").removeAttribute("src"); }
+function wfZoomSet(edge) {
+  const x = wf.skipEdit?.draft; if (!x) return;
+  wfDraftFromInputs();
+  x[edge === "s" ? "start" : "end"] = wf.zoom.t;
+  wfRenderScenes(); wfZoomShow();
+  toast(edge === "s" ? `The skip now starts at ${wfT(x.start)}` : `The movie now shows again at ${wfT(x.end)}`);
+}
+$("#wfZoom").addEventListener("click", e => {
+  const t = e.target;
+  if (t.id === "wfZClose" || t.id === "wfZoom" || t.classList.contains("stage")) wfZoomClose();
+  else if (t.classList.contains("prev")) wfZoomStep(-1);
+  else if (t.classList.contains("next")) wfZoomStep(1);
+  else if (t.id === "wfZStart") wfZoomSet("s");
+  else if (t.id === "wfZEnd") wfZoomSet("e");
+});
+$("#wfZB").addEventListener("change", e => { wf.zoomBright = e.target.checked; wfZoomShow(); });
+document.addEventListener("keydown", e => {
+  if (!wf.zoom) return;
+  if (e.key === "Escape") wfZoomClose();
+  else if (e.key === "ArrowLeft") wfZoomStep(e.shiftKey ? -5 : -1);
+  else if (e.key === "ArrowRight") wfZoomStep(e.shiftKey ? 5 : 1);
+  else return;
+  e.preventDefault(); e.stopImmediatePropagation();
+}, true);
 // A frame that couldn't be read: say so in its place, and once per strip ask the server why.
 async function wfFrameErr(img) {
   const url = img.src;
@@ -391,14 +443,14 @@ function wfSkipEditor(ed) {
       <input type="text" id="wfSkNote" placeholder="What happens (a note for later)" value="${esc(sp[3] || "")}" style="flex:1;min-width:200px"></div>
     ${x.spans.length > 1 ? `<p class="sub" style="margin:0">Also filed as ${x.spans.slice(1).map(z => esc(wfCatLabel(z[0]))).join(", ")} (kept).</p>` : ""}
     <p class="state-review" id="wfFrameNote" style="margin:0" hidden></p>
-    <div class="wfstrip-h">Start · click the first frame to skip <span id="wfCutsS"></span></div>
-    <div class="wfstrip" data-edge="s">${wfFrames(around(x.start), t => t >= x.start && t < x.end ? "in" : "")}</div>
+    <div class="wfstrip-h">Start · “start here” under the first frame to skip <span id="wfCutsS"></span></div>
+    <div class="wfstrip" data-edge="s">${wfFrames(around(x.start), t => t >= x.start && t < x.end ? "in" : "", "s")}</div>
     <div class="wfstrip-h">Inside the skip</div>
     <div class="wfstrip">${wfFrames(inside, () => "in")}</div>
-    <div class="wfstrip-h">End · click the first frame to show again <span id="wfCutsE"></span></div>
-    <div class="wfstrip" data-edge="e">${wfFrames(around(x.end), t => t >= x.start && t < x.end ? "in" : "")}</div>
+    <div class="wfstrip-h">End · “show from here” under the first frame to show again <span id="wfCutsE"></span></div>
+    <div class="wfstrip" data-edge="e">${wfFrames(around(x.end), t => t >= x.start && t < x.end ? "in" : "", "e")}</div>
     <div class="row-flex"><button class="primary" id="wfSkSave" ${len > 0 ? "" : "disabled"}>Save skip</button><button id="wfSkCancel">Cancel</button>
-      ${ed.id ? `<button id="wfSkDel">Delete skip</button>` : ""}<span class="sub">Frames with a red edge are skipped. Saved skips go into the filter file when you publish.</span></div></div>`;
+      ${ed.id ? `<button id="wfSkDel">Delete skip</button>` : ""}<span class="sub">Frames with a red edge are skipped. Click a frame to zoom in. Saved skips go into the filter file when you publish.</span></div></div>`;
 }
 function wfEditSkip(draft, id = null) {
   wf.skipEdit = {movie: wf.d.row.id, id, draft: JSON.parse(JSON.stringify(draft))};
@@ -453,9 +505,10 @@ $("#wfScenesCard").addEventListener("click", async e => {
     } else if (t.id === "wfSnapS" || t.id === "wfSnapE") { wfDraftFromInputs(); await wfSnap(t.id === "wfSnapS" ? "s" : "e"); }
     else if (t.classList.contains("wfcut")) {
       wfDraftFromInputs(); wf.skipEdit.draft[t.dataset.edge === "s" ? "start" : "end"] = +t.dataset.t; wfRenderScenes();
-    } else if (t.closest(".wfstrip[data-edge] .wffr")) {
-      const f = t.closest(".wffr"), edge = f.parentElement.dataset.edge;
-      wfDraftFromInputs(); wf.skipEdit.draft[edge === "s" ? "start" : "end"] = +f.dataset.t; wfRenderScenes();
+    } else if (t.classList.contains("wfset")) {
+      wfDraftFromInputs(); wf.skipEdit.draft[t.dataset.edge === "s" ? "start" : "end"] = +t.closest(".wffr").dataset.t; wfRenderScenes();
+    } else if (t.closest(".wffr")) {
+      wfDraftFromInputs(); wfZoom(+t.closest(".wffr").dataset.t);
     } else if (t.classList.contains("wfhlook")) {
       const x = d.hints.find(z => z.key === t.closest(".wfhint").dataset.key);
       wfEditSkip({start: x.start, end: x.end, spans: [["sex", "high", "both", ""]], on: true});

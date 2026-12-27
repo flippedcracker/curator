@@ -202,13 +202,22 @@
   .wfstrip-h { font-size: 12px; color: var(--dim); margin-top: 4px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .wfstrip { display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 4px; }
   .wffr { margin: 0; flex: none; width: 160px; text-align: center; font: 11px ui-monospace, Menlo, monospace; color: var(--dim); }
-  .wfstrip[data-edge] .wffr { cursor: pointer; }
+  .wffr { cursor: zoom-in; }
+  .wffr button.wfset { font-size: 11px; font-family: system-ui, sans-serif; }
   .wffr img { width: 160px; aspect-ratio: 16 / 9; object-fit: contain; background: #000; display: block; border-radius: 3px; border: 3px solid transparent; }
   .wffr.in img { border-color: var(--bad); }
   .wffr-err { width: 160px; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; font-size: 11px;
               color: var(--dim); border: 1px dashed var(--line); border-radius: 3px; box-sizing: border-box; }
   .wffr.in .wffr-err { border-color: var(--bad); }
-  .wfstrip[data-edge] .wffr:hover img { border-color: var(--accent); }
+  .wffr:hover img { border-color: var(--accent); }
+  #wfZoom { position: fixed; inset: 0; background: #0b0c0e; z-index: 30; display: flex; flex-direction: column; }
+  #wfZoom .bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #wfZoom .stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 16px; position: relative; }
+  #wfZoom .stage img { max-width: 100%; max-height: 100%; object-fit: contain; box-shadow: 0 10px 50px #000a; cursor: default; }
+  #wfZoom .stage img.bright { filter: brightness(2.2) contrast(1.1); }
+  #wfZoom .nav { position: absolute; top: 50%; transform: translateY(-50%); font-size: 28px; padding: 0 16px; height: 56px; background: #1c1f25cc; }
+  #wfZoom .nav.prev { left: 16px; } #wfZoom .nav.next { right: 16px; }
+  #wfZoom .foot { padding: 0 16px 12px; text-align: center; }
   .wfhint { border-top: 1px solid #22262d; padding: 8px 0; }
   .wfhint .sub { margin-top: 4px; }
   .wfhint button { height: 28px; }
@@ -460,6 +469,19 @@
     </div>
     <div id="vOpts"></div>
   </div>
+</div>
+<div id="wfZoom" hidden>
+  <div class="bar">
+    <span id="wfZT" class="mono" style="font-size:15px"></span>
+    <span class="spacer"></span>
+    <label class="row-flex" title="For dark scenes: only the picture here is brightened"><input type="checkbox" class="chk" id="wfZB"> Brighter</label>
+    <button id="wfZStart" title="Skip from this frame on">Start the skip here</button>
+    <button id="wfZEnd" title="Show the movie again from this frame">Show again from here</button>
+    <button class="close" id="wfZClose" aria-label="Close">×</button>
+  </div>
+  <div class="stage"><button class="nav prev" aria-label="Earlier">‹</button><img id="wfZImg" alt="">
+    <div id="wfZErr" class="sub" hidden>Couldn't read this frame.</div><button class="nav next" aria-label="Later">›</button></div>
+  <div class="foot sub" id="wfZStep"></div>
 </div>
 <div id="toast"></div>
 

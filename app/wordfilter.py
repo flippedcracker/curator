@@ -1101,7 +1101,7 @@ class WordFilter:
     def frame(self, it, t, width=240):
         """One frame of the movie at t seconds, as JPEG bytes (cached)."""
         f = self.video(it)
-        width = max(80, min(int(width), 640))
+        width = max(80, min(int(width), 1280))
         st = f.stat()
         key = hashlib.sha1(f"{f}|{st.st_mtime_ns}|{t:.3f}|{width}".encode()).hexdigest()
         out = self.frames_dir / f"{key}.jpg"

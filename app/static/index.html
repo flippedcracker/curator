@@ -214,6 +214,7 @@
   </nav>
   <span class="spacer"></span>
   <span id="status" class="pill">Idle</span>
+  <button id="stopBtn" hidden title="Stop the background work: empty the queues and stop what is running at its next step">Stop</button>
   <button id="scanBtn">Rescan library</button>
 </header>
 <main>
@@ -649,6 +650,14 @@ $("#bReplace").onclick = () => {
   bulk("/api/write", {replace: true}, r => `${r.queued} queued`);
 };
 $("#bIntros").onclick = () => bulk("/api/intros", {}, r => `${r.seasons} season(s) queued for intro and credits detection`);
+$("#stopBtn").onclick = async () => {
+  if (!confirm("Stop what Curator is doing? Queued work is dropped; you can start it again any time.")) return;
+  try {
+    const r = await api("/api/stop", {method: "POST"});
+    toast(r.stopped.length ? "Stopping… " + r.stopped.join(", ") : "Nothing was running");
+  } catch (e) { toast(e.message); }
+  poll();
+};
 $("#scanBtn").onclick = async () => { await api("/api/scan", {method: "POST"}); toast("Rescanning…"); setTimeout(poll, 800); };
 
 // ------------------------------------------------------------ details
@@ -966,6 +975,8 @@ async function poll() {
   const busy = s.scanning || s.queued || s.current || s.intro_pending || s.lengths?.running || s.wf?.current || s.wf?.queued;
   const st = $("#status");
   st.classList.toggle("busy", !!busy);
+  // Scanning can't be stopped (it's quick); everything else can.
+  $("#stopBtn").hidden = !(s.queued || s.current || s.intro_pending || s.lengths?.running || s.wf?.current || s.wf?.queued || s.wf?.probe?.running);
   st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes`
     : s.lengths?.running ? `Checking lengths · ${s.lengths.done}/${s.lengths.total}` : wfStatusText(s) || "Idle";
   wfPoll(s);

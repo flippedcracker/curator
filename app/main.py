@@ -79,7 +79,7 @@ wf = None                                                     # the word filter 
 durations = runtime.Durations(CACHE_DIR / "durations.json")
 LENGTHS_FILE = CACHE_DIR / "lengths.json"
 lengths = {}                                                  # item id -> {"checked_at", "issues": [...]}
-length_state = {"running": False, "done": 0, "total": 0}
+length_state = {"running": False, "done": 0, "total": 0, "stop": False}
 
 
 # ------------------------------------------------------------------ persistence
@@ -174,12 +174,15 @@ def check_all_lengths():
     with lock:
         if length_state["running"]:
             return
-        length_state.update(running=True, done=0)
+        length_state.update(running=True, done=0, stop=False)
         items = [it for it in index["items"].values() if it["kind"] in ("movie", "show") and match_of(it["id"]).get("tmdb_id")]
         length_state["total"] = len(items)
     try:
         flagged = 0
         for n, it in enumerate(items):
+            if length_state["stop"]:
+                note(f"Length check stopped after {n} of {len(items)} titles")
+                break
             check_length(it)
             flagged += bool(lengths.get(it["id"], {}).get("issues"))
             length_state["done"] = n + 1
@@ -792,6 +795,39 @@ def jobs_status():
                 "intro_pending": len(intros.pending) if intros else 0,
                 "lengths": dict(length_state), "wf": wf.status() if wf else None,
                 "scanning": index["scanning"], "activity": list(activity)[:60]}
+
+
+@app.post("/api/stop")
+def stop_all():
+    """Stop Curator's background work: queues are emptied, and what is running stops at its next step
+    (the title being matched or written finishes first, as that takes seconds)."""
+    with lock:
+        dropped = len(job_state["queued"])
+        while True:
+            try:
+                jobs.get_nowait()
+            except queue.Empty:
+                break
+        job_state["queued"].clear()
+        if length_state["running"]:
+            length_state["stop"] = True
+    parts = []
+    if dropped:
+        parts.append(f"{dropped} queued title(s) dropped")
+    if intros:
+        n = intros.stop()
+        if n:
+            parts.append(f"intro & credits detection stopped ({n} episodes)")
+    if wf:
+        if wf.probe_state["running"]:
+            parts.append("subtitle check stopping")
+        n = wf.stop()
+        if n:
+            parts.append(f"word filter stopped ({n} movie(s))")
+    if length_state["stop"]:
+        parts.append("length check stopping")
+    note("Stopped: " + ", ".join(parts) if parts else "Stop: nothing was running")
+    return {"stopped": parts}
 
 
 @app.post("/api/intros")

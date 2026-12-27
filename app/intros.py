@@ -45,6 +45,10 @@ CREDITS_CHAPTER_RE = re.compile(r"\b(credits|end credits|closing credits|ending|
 NICE = ["nice", "-n", "10"] if shutil.which("nice") else []
 
 
+class Stopped(Exception):
+    """Someone pressed Stop: the season being analysed is dropped and nothing partial is saved."""
+
+
 class IntroFinder:
     def __init__(self, cache_file: Path, resolve, on_done=None):
         """resolve(path) -> real Path of an episode. on_done(paths) runs after each season."""
@@ -55,6 +59,8 @@ class IntroFinder:
         self.pending = set()     # episode paths queued or being analysed
         self.lock = threading.Lock()
         self.jobs = queue.Queue()
+        self.stops = 0           # bumped by stop(); a season started before the bump gives up
+        self._run = 0
         try:
             self.results = json.loads(cache_file.read_text())
         except (OSError, ValueError):
@@ -79,6 +85,25 @@ class IntroFinder:
             self.pending.update(season_paths)
         self.jobs.put(list(season_paths))
 
+    def stop(self) -> int:
+        """Drop every queued season and stop the one being analysed at its next file. Returns episodes dropped."""
+        dropped = []
+        with self.lock:
+            self.stops += 1
+            while True:
+                try:
+                    dropped.append(self.jobs.get_nowait())
+                except queue.Empty:
+                    break
+            n = len(self.pending)
+            for paths in dropped:
+                self.pending.difference_update(paths)
+        return n
+
+    def _check(self):
+        if self.stops != self._run:
+            raise Stopped
+
     def _done(self, p) -> bool:
         """Intro and credits both looked for since the file last changed."""
         rec = self.results.get(p)
@@ -97,8 +122,12 @@ class IntroFinder:
     def _worker(self):
         while True:
             paths = self.jobs.get()
+            with self.lock:
+                self._run = self.stops
             try:
                 self._analyse_season(paths)
+            except Stopped:
+                log.info("Intro detection stopped")
             except Exception:
                 log.exception("Intro detection failed")
             finally:
@@ -135,6 +164,7 @@ class IntroFinder:
             return
         need_fp = []
         for p in todo:
+            self._check()
             ch = chapter_credits(self.resolve(p))
             if ch:
                 self._store_credits(p, *ch, source="chapters")
@@ -144,6 +174,7 @@ class IntroFinder:
             return
         tails = {}
         for p in paths:   # neighbours are needed even when their own credits are known
+            self._check()
             dur = duration(self.resolve(p))
             if dur and dur > 300:
                 off = max(0.0, dur - TAIL_SECONDS)
@@ -163,10 +194,15 @@ class IntroFinder:
                     # Keep the longest repeated stretch: the closing theme rather than a short sting.
                     if p not in best or (seg[1] - seg[0]) > (best[p][1] - best[p][0]):
                         best[p] = seg
+        blacks = {}
+        for p in need_fp:
+            self._check()
+            dur = tails[p][1] if p in tails else duration(self.resolve(p))
+            blacks[p] = (dur, black_spans(self.resolve(p), max(0.0, dur - TAIL_SECONDS)) if dur and dur > 300 else None)
         for p in need_fp:
             seg = best.get(p)
-            dur = tails[p][1] if p in tails else duration(self.resolve(p))
-            blk = black_credits(black_spans(self.resolve(p), max(0.0, dur - TAIL_SECONDS)), dur) if dur and dur > 300 else None
+            dur, spans = blacks[p]
+            blk = black_credits(spans, dur) if spans is not None else None
             if blk:
                 # Credits on true black are the surer sign: a closing theme often starts over the last scene.
                 seg = (blk[0], max(blk[1], seg[1]) if seg and seg[1] > blk[0] else blk[1])
@@ -180,6 +216,7 @@ class IntroFinder:
     def _find_intros(self, paths, fresh):
         need_fp = []
         for p in fresh:
+            self._check()
             ch = chapter_intro(self.resolve(p))
             if ch:
                 self._store(p, *ch, source="chapters")
@@ -187,8 +224,12 @@ class IntroFinder:
                 need_fp.append(p)
         if not need_fp:
             return
-        prints = {p: fingerprint(self.resolve(p)) for p in paths}
-        prints = {p: fp for p, fp in prints.items() if fp is not None and len(fp) > 200}
+        prints = {}
+        for p in paths:
+            self._check()
+            fp = fingerprint(self.resolve(p))
+            if fp is not None and len(fp) > 200:
+                prints[p] = fp
         best = {}  # path -> (start, end)
         ordered = [p for p in paths if p in prints]
         for i, a in enumerate(ordered):

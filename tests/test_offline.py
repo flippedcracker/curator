@@ -346,6 +346,62 @@ def test_credits_detection():
         im.fingerprint, im.duration, im.chapter_credits, im.chapter_intro, im.black_spans = saved
 
 
+def test_stop():
+    """Stop empties the queues and stops the season being analysed at its next file, saving nothing partial."""
+    import threading
+    import time as t
+    from app import intros as im
+    # Main queue (no worker runs in the tests, so queued jobs just sit there).
+    if not main.index["items"]:
+        test_end_to_end()
+    ids = list(main.index["items"])[:3]
+    for i in ids:
+        main.enqueue("match", i)
+    assert main.jobs_status()["queued"] == 3
+    r = main.stop_all()
+    assert main.jobs_status()["queued"] == 0 and main.jobs.empty() and "3 queued title(s) dropped" in r["stopped"]
+
+    calls, started, release = [], threading.Event(), threading.Event()
+
+    def slow_fp(f, start=0.0):
+        calls.append(f.name)
+        started.set()
+        release.wait(5)
+        return None
+    saved = (im.fingerprint, im.duration, im.chapter_credits, im.chapter_intro, im.black_spans)
+    im.fingerprint, im.duration, im.black_spans = slow_fp, lambda f: 1500.0, lambda f, start: []
+    im.chapter_credits = im.chapter_intro = lambda f: None
+    try:
+        d = Path(tempfile.mkdtemp())
+        season = [f"e{n}.mkv" for n in range(1, 6)]
+        for n in season:
+            (d / n).write_bytes(b"")
+        finder = im.IntroFinder(d / "markers.json", lambda p: d / p)
+        finder.queue_season(season)
+        finder.queue_season(["other1.mkv", "other2.mkv"])   # waits behind the first season
+        assert started.wait(5)
+        assert finder.stop() == 7
+        release.set()
+        for _ in range(100):
+            if not finder.pending:
+                break
+            t.sleep(0.05)
+        assert not finder.pending and calls == ["e1.mkv"], calls     # stopped before the second file
+        assert not finder.results                                     # nothing half-done was saved
+        # A season queued after the stop runs normally.
+        calls.clear()
+        im.fingerprint = lambda f, start=0.0: calls.append(f.name)
+        finder.queue_season(season[:2])
+        for _ in range(100):
+            if not finder.pending:
+                break
+            t.sleep(0.05)
+        assert calls and finder.results.get("e1.mkv", {}).get("source") == "none"
+    finally:
+        release.set()
+        im.fingerprint, im.duration, im.chapter_credits, im.chapter_intro, im.black_spans = saved
+
+
 def test_auto_fill():
     """Confident titles are queued once; titles needing a person, or with the same gaps as last time, aren't."""
     main.intros = None
@@ -589,6 +645,7 @@ if __name__ == "__main__":
     test_own_images()
     test_marker_sync()
     test_credits_detection()
+    test_stop()
     test_lengths()
     test_auto_fill()
     test_episode_titles()

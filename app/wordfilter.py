@@ -243,6 +243,10 @@ def build_mcf(meta, start, end, cues):
 
 
 # ------------------------------------------------------------------ the tool
+class Stopped(Exception):
+    """Someone pressed Stop."""
+
+
 class WordFilter:
     def __init__(self, movies_dir: Path, data_dir: Path, cache_dir: Path, setting, note, movie_items, movie_meta):
         self.movies_dir = movies_dir
@@ -260,6 +264,8 @@ class WordFilter:
         self.queued = {}                     # item id -> action
         self.current = None                  # {"id", "action", "done", "total"}
         self.probe_state = {"running": False, "done": 0, "total": 0}
+        self.stops = 0                       # bumped by stop(); work started before the bump gives up
+        self._run = 0
         self._bazarr_ids = {}
         self.groups = self._load(self.dir / "words.json", None) or json.loads(json.dumps(DEFAULT_GROUPS))
         self.movies = self._load(self.dir / "movies.json", {})
@@ -388,14 +394,19 @@ class WordFilter:
             if self.probe_state["running"]:
                 return
             self.probe_state.update(running=True, done=0, total=len(items))
+            run = self.stops
         try:
             for n, it in enumerate(items, 1):
+                self._check(run)
                 self.probe(it)
                 self.sidecars(it, fresh=True)    # new downloads from Bazarr show up after each scan
                 self.probe_state["done"] = n
                 if n % 100 == 0:
                     self._save_probes()
             self._save_probes()
+        except Stopped:
+            self._save_probes()
+            self.note("Subtitle check stopped")
         except Exception:
             log.exception("Subtitle check failed")
         finally:
@@ -497,6 +508,10 @@ class WordFilter:
                 t0 = time.time()
                 try:
                     for line in proc.stdout:
+                        if self.stops != self._run:
+                            proc.kill()
+                            proc.wait()
+                            raise Stopped
                         if duration and line.startswith("out_time_us=") and self.current:
                             try:
                                 at = int(line.split("=", 1)[1]) / 1e6
@@ -569,6 +584,24 @@ class WordFilter:
         self.jobs.put((action, item_id, opts))
         return True
 
+    def stop(self) -> int:
+        """Drop the queue and stop the movie being worked on, and the subtitle check, at their next step.
+        Returns how many movies were queued or working."""
+        with self.lock:
+            self.stops += 1
+            n = len(self.queued) + bool(self.current)
+            while True:
+                try:
+                    self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+            self.queued.clear()
+        return n
+
+    def _check(self, run=None):
+        if self.stops != (self._run if run is None else run):
+            raise Stopped
+
     def status(self):
         with self.lock:
             return {"queued": len(self.queued), "current": dict(self.current) if self.current else None,
@@ -586,6 +619,7 @@ class WordFilter:
         while True:
             action, item_id, opts = self.jobs.get()
             with self.lock:
+                self._run = self.stops
                 self.queued.pop(item_id, None)
                 self.current = {"id": item_id, "action": action, "done": 0, "total": 0, "step": ""}
             it = opts["item"]
@@ -597,6 +631,8 @@ class WordFilter:
                     self.note(f"Word filter: {it['name']}: read {n} subtitle lines", item_id)
                 elif action == "process":
                     self.process(it)
+            except Stopped:
+                self.note(f"Word filter: {it['name']}: stopped", item_id)
             except Exception as e:
                 log.exception("Word filter %s %s failed", action, item_id)
                 self.update(item_id, error=str(e))
@@ -722,6 +758,7 @@ class WordFilter:
         t_start = time.time()
         failed = 0
         for k, (i, (cs, ce, text), found) in enumerate(flagged):
+            self._check()
             t0, t1 = max(0.0, cs - WINDOW), ce + WINDOW
             try:
                 matches = self._listed(self.hear(f, stream, t0, t1, centre, model), groups)

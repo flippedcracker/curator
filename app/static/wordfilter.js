@@ -42,6 +42,18 @@ function wfMark(text, spans) {
   for (const [a, b] of spans) { h += esc(text.slice(at, a)) + `<mark>${esc(text.slice(a, b))}</mark>`; at = b; }
   return h + esc(text.slice(at));
 }
+// Whether each listed word in subtitle line i is muted, from its switch in the mutes list.
+// Found words are matched to the line by word and by which time it occurs in the line, as when
+// they were found. null: no switch for it (not found yet, or the lines changed since).
+function wfSpanStates(i, text, spans) {
+  const d = wf.d, seen = {};
+  const hits = d && !d.stale ? (d.hits || []).filter(h => h.cue === i && h.how !== "extra") : [];
+  return spans.map(sp => {
+    const w = text.slice(sp[0], sp[1]).toLowerCase(), n = seen[w] = (seen[w] ?? -1) + 1;
+    const h = hits.find(x => x.word.toLowerCase() === w && (x.n || 0) === n);
+    return h ? !!h.mute : null;
+  });
+}
 function wfGroupsFor(d) {
   const chosen = d?.groups;
   return wf.groups.filter(g => chosen ? chosen.includes(g.id) : g.on);
@@ -297,7 +309,7 @@ async function wfSetMutes(items, on) {
   for (const m of items) {                           // show it straight away, then save
     if (m.kind === "word") d.hits[m.index].mute = on; else d.other.find(o => o.key === m.key).on = on;
   }
-  d.unpublished = true; wfRenderMutes();
+  d.unpublished = true; wfRenderMutes(); if (wf.cues) wfRenderEditor();
   try { await api("/api/wf/mutes", {method: "POST", body: {id, changes}}); }
   catch (err) { toast(err.message); }
   wfOpen(id);
@@ -398,13 +410,16 @@ function wfRenderEditor() {
       <button id="wfSaveCues" class="primary" ${wf.dirty ? "" : "disabled"}>Save edits</button>
       <button id="wfSrt" title="Write these subtitles next to the movie, for Plex, Rivulet and other players">Save as .srt next to the movie</button></div>
     <table class="wfcues"><thead><tr><th>#</th><th>Start</th><th>End</th><th>Text</th><th></th></tr></thead><tbody>` +
-    shown.slice(0, wf.cueLimit).map(([i, c, f]) => `<tr class="wfcue${f.length ? " flag" : ""}" data-i="${i}">
+    shown.slice(0, wf.cueLimit).map(([i, c, f]) => { const on = wfSpanStates(i, c[2], f);
+      const muted = f.filter((_, k) => on[k] !== false), kept = f.filter((_, k) => on[k] === false);
+      return `<tr class="wfcue${muted.length ? " flag" : kept.length ? " kept" : ""}" data-i="${i}">
       <td class="sub">${i + 1}</td>
       <td><input type="text" class="t" data-k="0" value="${wfT(c[0])}"></td>
       <td><input type="text" class="t" data-k="1" value="${wfT(c[1])}"></td>
       <td><textarea rows="${Math.min(3, c[2].split("\n").length)}">${esc(c[2])}</textarea>
-        ${f.length ? `<div class="sub">Muted: ${f.map(s => `<mark>${esc(c[2].slice(s[0], s[1]))}</mark>`).join(" ")}</div>` : ""}</td>
-      <td><button class="wfline" title="Play this line">▶</button></td></tr>`).join("") +
+        ${muted.length || kept.length ? `<div class="sub">${muted.length ? `Muted: ${muted.map(s => `<mark>${esc(c[2].slice(s[0], s[1]))}</mark>`).join(" ")}` : ""}${
+          muted.length && kept.length ? " · " : ""}${kept.length ? `Mute off: ${kept.map(s => `<s>${esc(c[2].slice(s[0], s[1]))}</s>`).join(" ")}` : ""}</div>` : ""}</td>
+      <td><button class="wfline" title="Play this line">▶</button></td></tr>`; }).join("") +
     `</tbody></table>` + (shown.length > wf.cueLimit ? `<div class="more"><button id="wfCueMore">Show more (${shown.length - wf.cueLimit} left)</button></div>` : "")
     + (!shown.length ? `<p class="sub">No lines to show.</p>` : "");
 }

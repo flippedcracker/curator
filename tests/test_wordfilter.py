@@ -1,0 +1,204 @@
+"""Offline test of the word filter: a generated movie with embedded subtitles, and a fake whisper.
+
+    .venv/bin/python tests/test_wordfilter.py   (needs ffmpeg; no speech model or network)
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from app import wordfilter as wfm  # noqa: E402
+
+tmp = Path(tempfile.mkdtemp(prefix="curator-wf-test-"))
+MOVIES = tmp / "movies"
+folder = MOVIES / "movies" / "Test (2020)"
+folder.mkdir(parents=True)
+VIDEO = folder / "Test (2020).mkv"
+
+SRT = """1
+00:00:02,000 --> 00:00:04,000
+Who the <i>fuck</i> are you?
+
+2
+00:00:05,000 --> 00:00:06,000
+Nice day, isn't it?
+
+3
+00:00:08,000 --> 00:00:10,000
+What the f--k. You
+motherfucker!
+"""
+(tmp / "in.srt").write_text(SRT)
+subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=14",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=14", "-i", str(tmp / "in.srt"),
+                "-map", "1:v", "-map", "0:a", "-map", "2:s", "-c:v", "libx264", "-c:a", "aac", "-ac", "6",
+                "-c:s", "srt", "-metadata:s:s:0", "language=eng", "-metadata:s:a:0", "language=eng", str(VIDEO)],
+               check=True)
+(folder / "Test (2020).fr.srt").write_text(SRT)                 # another language: not a source
+(folder / "Test (2020).en.forced.srt").write_text(SRT)          # forced: listed last
+(folder / "Test (2020).en.hi.srt").write_text(SRT.replace("Nice day", "Damn, nice day"))
+
+# A fake whisper-cli: writes the JSON whisper.cpp writes with -ojf, with the words in $FAKE_WORDS
+# ([[text, dtw seconds into the clip], ...]). It records its arguments so the test can check them.
+fake = tmp / "whisper-cli"
+fake.write_text(textwrap.dedent(f"""\
+    #!{sys.executable}
+    import json, os, sys
+    a = sys.argv[1:]
+    open({str(tmp / "args.txt")!r}, "a").write(json.dumps(a) + "\\n")
+    words = json.loads(os.environ.get("FAKE_WORDS", "[]"))
+    toks = [{{"text": " " + w, "t_dtw": int(t * 100), "offsets": {{"from": int(t * 1000), "to": int(t * 1000) + 100}}}}
+            for w, t in words]
+    json.dump({{"transcription": [{{"tokens": [{{"text": "[_BEG_]"}}] + toks}}]}}, open(a[a.index("-of") + 1] + ".json", "w"))
+    """))
+fake.chmod(0o755)
+models = tmp / "models"
+models.mkdir()
+with open(models / "ggml-base.en.bin", "wb") as f:
+    f.truncate(11_000_000)
+os.environ.update(WHISPER_CLI=str(fake), WHISPER_MODELS_DIR=str(models))
+
+settings = {"wf_model": "base.en", "wf_threads": 2}
+notes = []
+ITEM = {"id": "movie:movies/Test (2020)/Test (2020).mkv", "kind": "movie", "category": "movies",
+        "name": "Test (2020)", "file": "movies/Test (2020)/Test (2020).mkv", "ids": {"imdb": "tt0000001"}}
+wf = wfm.WordFilter(MOVIES, tmp / "data", tmp / "cache", settings.get, lambda m, i=None: notes.append(m),
+                    lambda: [ITEM], lambda it: {"title": "Test", "year": 2020, "imdb": "tt0000001"})
+
+
+def run_job(action, **opts):
+    """Run a job the way the worker does, synchronously."""
+    wf.current = {"id": ITEM["id"], "action": action, "done": 0, "total": 0, "step": ""}
+    try:
+        if action == "process":
+            wf.process(ITEM)
+        else:
+            wf.load_source(ITEM, opts["source"])
+    finally:
+        wf.current = None
+
+
+def test_matching():
+    g = [{**x, "_rx": wfm.word_rx(x["words"])} for x in wfm.DEFAULT_GROUPS]
+    found = lambda t: [t[a:b] for a, b, _ in wfm.find_words(t, g)]
+    assert found("Who the fuck are you?") == ["fuck"]
+    assert found("You motherfuckers!") == ["motherfuckers"]
+    assert found("what the f--k, f***ing hell") == ["f--k", "f***ing", "hell"]
+    assert found("out of the way, if you want") == []          # "f---" must not become "f" + space
+    assert found("so cocky, spicy cumin, Fukushima, classic pass") == []
+    assert found("Oh my God. God-damn it, bitches") == ["Oh my God", "God-damn", "bitches"]
+
+
+def test_sources():
+    srcs = wf.sources(ITEM)
+    keys = [s["key"] for s in srcs]
+    assert keys[0].startswith("embedded:"), keys
+    assert "file:Test (2020).en.hi.srt" in keys and "file:Test (2020).fr.srt" not in keys
+    assert keys[-1] == "file:Test (2020).en.forced.srt"
+    assert wf.subs_summary(ITEM) == "embedded"
+
+
+def test_process_publish():
+    # Words heard in every window: "who the fuck are you" (clip times; the window starts 0.8 s before the line).
+    os.environ["FAKE_WORDS"] = json.dumps([["Who", 0.8], ["the", 1.0], ["fuck", 1.25], ["are", 1.6], ["you?", 1.8]])
+    run_job("process")
+    st = wf.state(ITEM["id"])
+    hits = st["hits"]
+    words = sorted(h["word"].lower() for h in hits)
+    assert "fuck" in words and "f--k" in words and "motherfucker" in words, words
+    first = next(h for h in hits if h["cue"] == 0)
+    assert first["how"] == "heard"
+    assert abs(first["start"] - (2.0 - 0.8 + 1.25 - 0.1)) < 0.01, first      # dtw - 0.1
+    assert abs(first["end"] - (2.0 - 0.8 + 1.6 + 0.05)) < 0.01, first        # next word's dtw + 0.05
+    args = json.loads((tmp / "args.txt").read_text().splitlines()[0])
+    assert "-nfa" in args and args[args.index("--dtw") + 1] == "base.en", args
+    # The line with two words: one heard, the other placed by estimate within the line.
+    third = [h for h in hits if h["cue"] == 2]
+    assert len(third) == 2 and {h["how"] for h in third} == {"heard", "estimated"}, third
+    est = next(h for h in third if h["how"] == "estimated")
+    assert 8.0 <= est["start"] < est["end"] <= 10.0
+
+    # Keep one word by hand; processing again keeps that choice.
+    i = next(n for n, h in enumerate(hits) if h["cue"] == 0)
+    wf.set_hit(ITEM["id"], i, mute=False)
+    run_job("process")
+    again = next(h for h in wf.state(ITEM["id"])["hits"] if h["cue"] == 0)
+    assert again["mute"] is False and again["by_hand"]
+    j = next(n for n, h in enumerate(wf.state(ITEM["id"])["hits"]) if h["cue"] == 2)
+    wf.set_hit(ITEM["id"], j, start=8.2, end=8.9)
+    run_job("process")
+    moved = [h for h in wf.state(ITEM["id"])["hits"] if h["how"] == "by hand"]
+    assert len(moved) == 1 and (moved[0]["start"], moved[0]["end"]) == (8.2, 8.9), moved
+
+    # An existing filter made elsewhere: a scene skip and a mute of its own.
+    wf.filters_dir.mkdir(parents=True, exist_ok=True)
+    f = wf.filter_file(ITEM)
+    f.write_text("WEBVTT MovieContentFilter 1.1.0\n\nNOTE\nSTART 00:00:00.500\nEND 00:00:13.000\n\n"
+                 "00:00:11.000 --> 00:00:12.000\nsex=high=both # a scene\n\n"
+                 "00:00:05.100 --> 00:00:05.400\nswearing=high=audio # f-word\n")
+    r = wf.publish(ITEM)
+    m = wfm.parse_mcf(f.read_text())
+    assert m["start"] == 0.5 and m["end"] == 13.0                      # kept from the file
+    assert sum(not c["mute"] for c in m["cues"]) == 1
+    assert sum(c["mute"] and not c["ours"] for c in m["cues"]) == 1
+    ours = [c for c in m["cues"] if c["ours"]]
+    assert len(ours) == r["mutes"] >= 1          # the first word is kept by hand
+    assert all(0 <= c["start"] < c["end"] for c in m["cues"])
+    assert "IMDB http://www.imdb.com/title/tt0000001/" in f.read_text()
+    # Publishing again replaces this tool's mutes instead of adding to them.
+    wf.publish(ITEM)
+    assert len([c for c in wfm.parse_mcf(f.read_text())["cues"] if c["ours"]]) == len(ours)
+    # Leaving out mutes made elsewhere; then removing ours leaves the skip.
+    wf.publish(ITEM, keep_other=False)
+    assert not [c for c in wfm.parse_mcf(f.read_text())["cues"] if c["mute"] and not c["ours"]]
+    wf.unpublish(ITEM)
+    rest = wfm.parse_mcf(f.read_text())["cues"]
+    assert len(rest) == 1 and not rest[0]["mute"]
+    row = wf.rows([ITEM])[0]
+    assert row["has_filter"] and row["state"] == "ready"
+
+    # Nothing heard: every word is placed by estimate, except the one given times by hand.
+    os.environ["FAKE_WORDS"] = "[]"
+    run_job("process")
+    assert sorted(h["how"] for h in wf.state(ITEM["id"])["hits"]) == ["by hand", "estimated", "estimated"]
+
+
+def test_editing():
+    w = wf.working(ITEM["id"])
+    cues = [list(c) for c in w["cues"]]
+    cues[1][2] = "Nice day, damn it."
+    wf.save_cues(ITEM["id"], cues)
+    groups = [{**g, "_rx": wfm.word_rx(g["words"])} for g in wf.word_groups()]
+    for g in groups:
+        g["on"] = True
+    wf.set_groups(groups)
+    d = wf.detail(ITEM)
+    assert d["stale"] and 1 in d["flags"], d["flags"]
+    wf.shift(ITEM["id"], -0.5)
+    assert wf.working(ITEM["id"])["cues"][0][0] == 1.5
+    r = wf.save_srt(ITEM)                      # embedded source: writes <stem>.en.srt
+    assert r == {"exists": "Test (2020).en.srt"} or r == {"written": "Test (2020).en.srt"}
+    if "exists" in r:
+        r = wf.save_srt(ITEM, overwrite=True)
+    text = (folder / "Test (2020).en.srt").read_text()
+    assert "00:00:01,500 --> 00:00:03,500" in text and "damn it" in text
+    assert wf.working(ITEM["id"])["source"] == "file:Test (2020).en.srt"
+    assert wfm.parse_subs("WEBVTT\n\n00:01.000 --> 00:02.500 align:start\nHello\n") == [[1.0, 2.5, "Hello"]]
+
+
+def test_clip():
+    data = wf.clip(ITEM, 1.0, 4.0, muted=True)
+    assert data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3"), data[:4]
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

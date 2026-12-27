@@ -93,6 +93,46 @@ answer for are retried on the next run.
 Not in this version: recap markers, renaming files, editing
 metadata by hand, and sending markers to Jellyfin.
 
+## Word filter
+
+The Word filter tab mutes chosen words in movies, for players that read
+[MovieContentFilter](https://github.com/delight-im/MovieContentFilter) files,
+such as Rivulet on Apple TV. The movie file is never changed: Curator writes
+`filters/<video file name>.mcf` in the movies folder (`FILTERS_DIR` to change
+it), and serves that folder at `/filters/` without sign-in. In Rivulet, set
+Settings → Playback → Content Filtering → list source to
+`http://<curator>/filters/`.
+
+- **Word list.** Groups of words (f-word, other swearing, God's name in vain,
+  slurs, crude and sexual), each on or off by default. A plain word matches
+  the whole word plus -s, -es and -ing; a word marked "inside" also matches
+  within longer words ("fuck" → "motherfucker"). A movie can use its own
+  choice of groups. Only the f-word group starts switched on.
+- **Subtitles.** The movie's own English text track, or a subtitle file next
+  to it (Bazarr's `<name>.en.srt`, for instance). Image-based tracks (PGS)
+  can't be read. With Bazarr's address and key in Settings, "Ask Bazarr to
+  look" asks it to search for a movie's missing subtitles. The lines are
+  copied into Curator, where they can be edited, shifted in time and saved
+  back as an `.srt` next to the movie (the old file is kept in `/data`).
+- **Finding the words.** Each line with a listed word is played to
+  [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (the centre channel
+  of 5.1 audio, where dialogue is, then the full mix), which finds when the
+  word is said from its DTW token timestamps. A word it can't hear is muted
+  over a wider stretch where it should be, and marked "estimated". Words
+  spoken without a subtitle line are not found. The model (base.en by
+  default, or small.en) is downloaded to `/cache/whisper` on first use; on an
+  older server, base takes about 7 s a line.
+- **Checking.** Every word found can be played as it is and with the mutes,
+  set to keep, or given new times by hand. Those choices survive processing
+  again.
+- **Publishing** writes the `.mcf`. Cues Curator didn't make are kept: scene
+  skips always, mutes made elsewhere unless you untick them.
+
+Why DTW timestamps: whisper's plain token times run about 0.3 s late. In a test
+on 28 f-word lines of a real movie, muting at those times and asking whisper
+large-v3 whether it could still hear the word let 13 through; DTW times with
+0.35 s before and 0.2 s after let 2 through, as many as muting the whole line did.
+
 ## Markers in the .nfo files
 
 Every intro Curator finds is also written into the episode's `.nfo`, inside
@@ -145,6 +185,8 @@ set `TMDB_API_KEY` or enter it in Settings.
 | `DATA_DIR` | `/data` | Settings, matches, markers, users. Back it up. |
 | `CACHE_DIR` | `/cache` | Library index, TMDB responses, thumbnails. Safe to delete. |
 | `TMDB_API_KEY` | | Used when no key is saved in Settings |
+| `FILTERS_DIR` | `<MOVIES_DIR>/filters` | Where the Word filter writes `.mcf` files |
+| `WHISPER_MODELS_DIR` | `<CACHE_DIR>/whisper` | Speech models for the Word filter |
 | `PUID` / `PGID` | | Owner of the files Curator writes |
 | `AUTH_MODE` | `off` | `authelia` puts every page behind an Authelia sign-in |
 | `AUTHELIA_URL`, `AUTHELIA_PORTAL_URL`, `APP_URL` | | Direct Authelia sign-in, as in BackScore |
@@ -159,6 +201,7 @@ into your library.
 ./scripts/dev.sh                         # sample library in .dev/, http://localhost:8080
 TMDB_API_KEY=… ./scripts/dev.sh          # with TMDB lookups
 .venv/bin/python tests/test_offline.py   # offline end-to-end test (stubbed TMDB)
+.venv/bin/python tests/test_wordfilter.py  # word filter, with a fake whisper (needs ffmpeg)
 ```
 
 To test on real titles, copy them from the server first. NFOs and artwork
@@ -194,7 +237,9 @@ contributed by its users. Settings → About credits all three.
 
 The Docker image includes [FFmpeg](https://ffmpeg.org/) and
 [Chromaprint](https://acoustid.org/chromaprint) from Debian (LGPL/GPL; the
-license texts are in the image under `/usr/share/doc`). Python libraries:
+license texts are in the image under `/usr/share/doc`), and
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT), built from source;
+its speech models are OpenAI's Whisper (MIT). Python libraries:
 [FastAPI](https://github.com/fastapi/fastapi) (MIT),
 [Uvicorn](https://github.com/encode/uvicorn) (BSD-3-Clause),
 [Pillow](https://github.com/python-pillow/Pillow) (MIT-CMU),

@@ -172,6 +172,31 @@
   #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line);
            padding: 8px 16px; border-radius: 99px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 20; }
   #toast.show { opacity: 1; }
+  /* Word filter */
+  .wf-head { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+  .wf-head h2 { margin: 0; font-size: 18px; }
+  .wf-cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); margin-bottom: 14px; }
+  .card2 { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; margin-bottom: 14px; min-width: 0; }
+  .wf-cards .card2 { margin-bottom: 0; }
+  .card2 h3 { font-size: 13px; color: var(--dim); text-transform: uppercase; letter-spacing: .6px; margin: 0 0 10px; font-weight: 600; }
+  mark { background: #5a4622; color: var(--text); border-radius: 3px; padding: 0 2px; }
+  .chip { display: inline-flex; align-items: center; gap: 2px; background: var(--panel2); border: 1px solid var(--line); border-radius: 99px;
+          padding: 1px 2px 1px 10px; margin: 0 4px 6px 0; cursor: pointer; font-size: 13px; }
+  .chip.in { border-color: #5a4622; }
+  .chip button { height: 22px; width: 22px; padding: 0; border: none; background: none; color: var(--dim); }
+  #wfGroups { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); margin-bottom: 12px; }
+  #wfGroups .card2 { margin: 0; }
+  .wfhits td, .wfcues td { vertical-align: top; }
+  .wfhits tr.kept td { opacity: .5; }
+  .mono { font: 12px/1.6 ui-monospace, Menlo, monospace; white-space: nowrap; }
+  .nowrap { white-space: nowrap; }
+  .wfhits button.wfplay { height: 26px; padding: 0 8px; font-size: 12px; }
+  .wfcues input.t { width: 112px; font: 12px ui-monospace, Menlo, monospace; height: 30px; }
+  .wfcues input.t.bad { border-color: var(--bad); }
+  .wfcues textarea { width: 100%; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; color: inherit; font: inherit;
+                     padding: 4px 8px; resize: vertical; display: block; }
+  .wfcues tr.flag td:first-child { box-shadow: inset 3px 0 var(--accent); }
+  .wfcues button.wfline { height: 30px; padding: 0 9px; }
   @media (max-width: 700px) { .hide-sm { display: none; } .toolbar input[type=search] { width: 100%; } }
 </style>
 </head>
@@ -182,6 +207,7 @@
     <button data-tab="movie" class="on">Movies</button>
     <button data-tab="show">TV shows</button>
     <button data-tab="artist">Music</button>
+    <button data-tab="wf">Word filter</button>
     <button data-tab="activity">Activity</button>
     <button data-tab="settings">Settings</button>
   </nav>
@@ -241,6 +267,67 @@
     <div class="more" id="more" hidden><button id="moreBtn">Show more</button></div>
   </section>
 
+  <section id="wfView" hidden>
+    <div id="wfList">
+      <div class="toolbar">
+        <input type="search" id="wfQ" placeholder="Search movies">
+        <select id="wfCat"></select>
+        <select id="wfFilter">
+          <option value="">Every movie</option>
+          <option value="usable">Has English subtitles</option>
+          <option value="nosubs">No usable subtitles</option>
+          <option value="new">Not processed yet</option>
+          <option value="found">Words found</option>
+          <option value="ready">Ready to publish</option>
+          <option value="published">Published</option>
+          <option value="hasfilter">Has a filter file</option>
+          <option value="error">Errors</option>
+        </select>
+        <button id="wfWordsBtn">Word list…</button>
+        <span class="counts" id="wfCounts"></span>
+      </div>
+      <div id="wfWords" class="card2" hidden>
+        <h3>Words to mute</h3>
+        <p class="sub" style="margin:0 0 10px">Groups set to “Mute by default” are used for every movie, unless a movie has its own choice.
+          A plain word matches the whole word, plus -s, -es and -ing (“bitch” finds “bitches”). Click a word to also match it inside longer
+          words, shown as …word… (“…fuck…” finds “motherfucker”). Censored spellings like f***, as some subtitles write them, need their own entry.</p>
+        <div id="wfGroups"></div>
+        <div class="row-flex">
+          <input type="text" id="wfTry" placeholder="Try a line: what would be muted?" style="flex:1;min-width:220px">
+          <button id="wfAddGroup">Add a group</button>
+          <button id="wfReloadWords">Undo changes</button>
+          <button class="primary" id="wfSaveWords">Save word list</button>
+        </div>
+        <p id="wfTryOut" style="margin:8px 0 0"></p>
+      </div>
+      <div class="bulk">
+        <label class="row-flex"><input type="checkbox" class="chk" id="wfSelAll"> <span id="wfSelCount">0 selected</span></label>
+        <span class="spacer"></span>
+        <button id="wfProcess" class="primary" disabled title="Load subtitles if needed and find the listed words in each selected movie">Find the words</button>
+      </div>
+      <table>
+        <thead><tr><th style="width:28px"></th><th>Movie</th><th class="hide-sm">Folder</th><th>Subtitles</th><th>Words to mute</th><th>Filter</th></tr></thead>
+        <tbody id="wfRows"></tbody>
+      </table>
+      <div class="more" id="wfMore" hidden><button id="wfMoreBtn">Show more</button></div>
+    </div>
+    <div id="wfMovie" hidden>
+      <div class="wf-head">
+        <button id="wfBack">← All movies</button>
+        <div><h2 id="wfTitle"></h2><div class="sub" id="wfFile"></div></div>
+        <span id="wfState"></span>
+      </div>
+      <div class="wf-cards">
+        <div class="card2" id="wfSubsCard"></div>
+        <div class="card2" id="wfWordsCard"></div>
+      </div>
+      <div class="card2" id="wfHitsCard" hidden></div>
+      <div class="card2" id="wfPubCard"></div>
+      <div class="card2" id="wfEditCard"></div>
+      <audio id="wfAudio" preload="none"></audio>
+    </div>
+  </section>
+
   <section id="activityView" hidden>
     <div class="act" id="act"></div>
   </section>
@@ -267,6 +354,22 @@
       <label>Lidarr API key
         <input type="password" id="sLidarrKey" placeholder="Lidarr → Settings → General → API Key" autocomplete="off">
       </label>
+      <h3 style="margin:8px 0 -6px">Word filter</h3>
+      <label>Speech model
+        <select id="sWfModel"></select>
+        <span class="help">Re-hears each subtitle line with a listed word. Small is a little more accurate and about 4× slower: on an older server, base takes about 7 s a line, small about 26 s. Downloaded on first use.</span>
+      </label>
+      <label>Threads
+        <span class="row-flex"><input type="text" id="sWfThreads" inputmode="numeric" style="width:72px"> <span class="help">0 = up to 12</span></span>
+      </label>
+      <label>Bazarr address
+        <input type="text" id="sBzUrl" placeholder="http://192.168.1.10:6767">
+        <span class="help">Optional. Lets the Word filter ask Bazarr to find subtitles for a movie that has none.</span>
+      </label>
+      <label>Bazarr API key
+        <input type="password" id="sBzKey" placeholder="Bazarr → Settings → General → API Key" autocomplete="off">
+      </label>
+      <p class="help" style="margin:-8px 0 0" id="sWfHelp"></p>
       <h3 style="margin:8px 0 -6px">Library</h3>
       <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros and credits automatically after writing a show's files</label>
       <label class="row-flex"><input type="checkbox" class="chk" id="sAuto"> Fill in missing files automatically after each scan</label>
@@ -597,6 +700,8 @@ async function openItem(id, fresh = false) {
           <input type="search" id="sq" placeholder="Search ${music ? "MusicBrainz" : "TMDB"}" value="${esc(i.guess_title)}" style="flex:1;min-width:180px">
           <input type="text" id="sy" placeholder="Year" value="${i.guess_year || ""}" style="width:72px" ${music ? "hidden" : ""}>
           <button id="sgo">Search</button></div><div class="cands" id="sres" style="margin-top:8px"></div>`;
+  if (i.kind === "movie") h += `<h3>Word filter</h3><div class="row-flex"><button id="dWf">Open in Word filter</button>
+          <span class="sub">Mute listed words with a filter file for Rivulet.</span></div>`;
   h += `<h3>Files</h3><div class="row-flex">
           <button class="primary" id="dWrite">Write missing files</button>
           <button id="dReplace">Replace all files</button>
@@ -654,6 +759,7 @@ async function openItem(id, fresh = false) {
     await api("/api/write", {method: "POST", body: {ids: [id], replace: true}}); toast("Queued"); poll(); setTimeout(() => openItem(id), 300);
   };
   if ($("#dIntros")) $("#dIntros").onclick = async () => { const r = await api("/api/intros", {method: "POST", body: {ids: [id], force: i.intro_count > 0}}); toast(`${r.seasons} season(s) queued`); poll(); setTimeout(() => openItem(id), 500); };
+  if ($("#dWf")) $("#dWf").onclick = () => { closeDrawer(); wf.openId = id; setTab("wf"); };
   if ($("#dUnmatch")) $("#dUnmatch").onclick = async () => { await api("/api/unmatch", {method: "POST", body: {ids: [id]}}); await loadLibrary(); openItem(id); };
 }
 function candHtml(c, m) {
@@ -830,6 +936,9 @@ function setTab(t) {
   $("#libView").hidden = !isLib;
   $("#activityView").hidden = t !== "activity";
   $("#settingsView").hidden = t !== "settings";
+  $("#wfView").hidden = t !== "wf";
+  $("#scanBtn").hidden = t === "wf";
+  if (t === "wf") wfShow();
   if (isLib) { if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } } renderCats(); render(); }
   if (isLib) {
     document.querySelectorAll("#filter option[data-video]").forEach(o => o.hidden = t === "artist");
@@ -853,11 +962,12 @@ async function poll() {
   clearTimeout(pollTimer);
   let s;
   try { s = await api("/api/jobs"); } catch { pollTimer = setTimeout(poll, 10000); return; }
-  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.lengths?.running;
+  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.lengths?.running || s.wf?.current || s.wf?.queued;
   const st = $("#status");
   st.classList.toggle("busy", !!busy);
   st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes`
-    : s.lengths?.running ? `Checking lengths · ${s.lengths.done}/${s.lengths.total}` : "Idle";
+    : s.lengths?.running ? `Checking lengths · ${s.lengths.done}/${s.lengths.total}` : wfStatusText(s) || "Idle";
+  wfPoll(s);
   $("#act").innerHTML = s.activity.map(a => `<div><time>${new Date(a.t * 1000).toLocaleTimeString()}</time>${esc(a.msg)}</div>`).join("") || `<span class="sub">Nothing yet.</span>`;
   const stamp = `${s.done}|${s.scanning}|${s.current}|${s.activity[0]?.t}`;
   if (stamp !== lastStamp) {
@@ -882,6 +992,11 @@ async function loadSettings() {
   $("#sFanart").value = ""; $("#sFanart").placeholder = s.fanart_key_set ? "Saved. Type to replace." : "Personal API key";
   $("#sLidarrUrl").value = s.lidarr_url || "";
   $("#sLidarrKey").value = ""; $("#sLidarrKey").placeholder = s.lidarr_key_set ? "Saved. Type to replace." : "Lidarr → Settings → General → API Key";
+  $("#sWfModel").innerHTML = s.wf_models.map(m => `<option ${m === s.wf_model ? "selected" : ""}>${esc(m)}</option>`).join("");
+  $("#sWfThreads").value = s.wf_threads || 0;
+  $("#sBzUrl").value = s.bazarr_url || "";
+  $("#sBzKey").value = ""; $("#sBzKey").placeholder = s.bazarr_key_set ? "Saved. Type to replace." : "Bazarr → Settings → General → API Key";
+  $("#sWfHelp").innerHTML = `Filter files are written to <code>${esc(s.filters_dir)}</code>. In Rivulet, set Settings → Playback → Content Filtering → list source to <code>${esc(location.origin)}/filters/</code>.`;
 }
 $("#sSave").onclick = async () => {
   const body = {language: $("#sLang").value, auto_intros: $("#sIntros").checked, auto_write: $("#sAuto").checked};
@@ -891,6 +1006,11 @@ $("#sSave").onclick = async () => {
   if ($("#sFanart").value.trim()) body.fanart_key = $("#sFanart").value.trim();
   body.lidarr_url = $("#sLidarrUrl").value.trim();
   if ($("#sLidarrKey").value.trim()) body.lidarr_key = $("#sLidarrKey").value.trim();
+  body.wf_model = $("#sWfModel").value;
+  const th = parseInt($("#sWfThreads").value, 10);
+  if (!Number.isNaN(th)) body.wf_threads = th;
+  body.bazarr_url = $("#sBzUrl").value.trim();
+  if ($("#sBzKey").value.trim()) body.bazarr_key = $("#sBzKey").value.trim();
   try { await api("/api/settings", {method: "POST", body}); toast("Saved"); loadSettings(); loadLibrary(); }
   catch (e) { toast(e.message); }
 };
@@ -909,7 +1029,8 @@ new ResizeObserver(() => {
 }).observe($("#drawer .head"));
 
 const start = (location.hash || "#movie").slice(1);
-loadLibrary().then(() => { setTab(["movie", "show", "artist", "activity", "settings"].includes(start) ? start : "movie"); poll(); });
+loadLibrary().then(() => { setTab(["movie", "show", "artist", "wf", "activity", "settings"].includes(start) ? start : "movie"); poll(); });
 </script>
+<script src="/wordfilter.js"></script>
 </body>
 </html>

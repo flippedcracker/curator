@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-from . import auth, library, music, runtime, writer
+from . import auth, library, music, runtime, wordfilter, writer
 from .music import MusicError
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
@@ -49,6 +49,10 @@ DEFAULT_SETTINGS = {
     "fanart_key": "",      # fanart.tv personal API key: artist photos, backgrounds, logos
     "lidarr_url": "",      # e.g. http://192.168.1.10:8686: Lidarr's MusicBrainz ids for each folder
     "lidarr_key": "",
+    "wf_model": "base.en",  # whisper model for the word filter: tiny.en, base.en or small.en
+    "wf_threads": 0,       # whisper threads (0 = up to 12)
+    "bazarr_url": "",      # e.g. http://192.168.1.65:6767: ask Bazarr to find missing subtitles
+    "bazarr_key": "",
 }
 
 lock = threading.RLock()
@@ -71,6 +75,7 @@ tmdb = TMDB(lambda: setting("tmdb_key"), lambda: setting("language") or "en-US",
 _contact = os.environ.get("MUSICBRAINZ_CONTACT", "").strip()
 sources = music.MusicSources(CACHE_DIR, setting, f"Curator/1.0 ( {_contact or 'self-hosted media manager'} )")
 intros = None
+wf = None                                                     # the word filter (wordfilter.WordFilter)
 durations = runtime.Durations(CACHE_DIR / "durations.json")
 LENGTHS_FILE = CACHE_DIR / "lengths.json"
 lengths = {}                                                  # item id -> {"checked_at", "issues": [...]}
@@ -123,6 +128,9 @@ def run_scan():
             index["items"] = items
             index["scanned_at"] = time.time()
         save_index()
+        if wf:
+            movies = [it for it in items.values() if it["kind"] == "movie"]
+            threading.Thread(target=wf.probe_all, args=(movies,), daemon=True, name="wf-probe").start()
         sync_all_markers()
         if setting("auto_write"):
             auto_fill()
@@ -558,7 +566,7 @@ def rescan_timer():
 # ------------------------------------------------------------------ app
 @asynccontextmanager
 async def lifespan(_app):
-    global intros
+    global intros, wf
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -571,6 +579,8 @@ async def lifespan(_app):
         store["settings"]["marker_api_key"] = secrets.token_urlsafe(24)
         save_store()
     auth.init()
+    wf = wordfilter.WordFilter(MOVIES_DIR, DATA_DIR, CACHE_DIR, setting, note,
+                               lambda: [it for it in index["items"].values() if it["kind"] == "movie"], movie_meta)
     intros = IntroFinder(DATA_DIR / "markers.json", lambda p: TV_DIR / p, on_done=after_intro_season)
     try:
         lengths.update(json.loads(LENGTHS_FILE.read_text()))
@@ -602,7 +612,8 @@ def marker_key_ok(request: Request) -> bool:
 @app.middleware("http")
 async def require_sign_in(request: Request, call_next):
     path = request.url.path
-    if (not auth.enabled() or path in OPEN_PATHS or auth.current_user(request)
+    # /filters/ is open: Rivulet fetches .mcf files there and can't sign in.
+    if (not auth.enabled() or path in OPEN_PATHS or path.startswith("/filters/") or auth.current_user(request)
             or (path.startswith("/api/markers") and marker_key_ok(request))):
         return await call_next(request)
     if path.startswith("/api/"):
@@ -613,6 +624,11 @@ async def require_sign_in(request: Request, call_next):
 @app.get("/")
 def page():
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/wordfilter.js")
+def wordfilter_js():
+    return FileResponse(STATIC / "wordfilter.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/favicon.svg")
@@ -774,7 +790,7 @@ def jobs_status():
         return {"queued": len(job_state["queued"]), "current": cur[1] if cur else None,
                 "current_action": cur[0] if cur else None, "done": job_state["done"],
                 "intro_pending": len(intros.pending) if intros else 0,
-                "lengths": dict(length_state),
+                "lengths": dict(length_state), "wf": wf.status() if wf else None,
                 "scanning": index["scanning"], "activity": list(activity)[:60]}
 
 
@@ -1015,6 +1031,10 @@ class SettingsIn(BaseModel):
     fanart_key: str | None = None
     lidarr_url: str | None = None
     lidarr_key: str | None = None
+    wf_model: str | None = None
+    wf_threads: int | None = None
+    bazarr_url: str | None = None
+    bazarr_key: str | None = None
     new_marker_key: bool = False
 
 
@@ -1028,6 +1048,9 @@ def settings_view():
             "marker_api_key": s.get("marker_api_key"),
             "fanart_key_set": bool(s.get("fanart_key")), "lidarr_url": s.get("lidarr_url") or "",
             "lidarr_key_set": bool(s.get("lidarr_key")),
+            "wf_model": s.get("wf_model") or "base.en", "wf_threads": s.get("wf_threads") or 0,
+            "wf_models": list(wordfilter.MODELS), "bazarr_url": s.get("bazarr_url") or "",
+            "bazarr_key_set": bool(s.get("bazarr_key")), "filters_dir": str(wf.filters_dir) if wf else "",
             "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
 
 
@@ -1056,6 +1079,14 @@ def post_settings(body: SettingsIn):
             s["lidarr_url"] = body.lidarr_url.strip().rstrip("/")
         if body.lidarr_key is not None:
             s["lidarr_key"] = body.lidarr_key.strip()
+        if body.wf_model in wordfilter.MODELS:
+            s["wf_model"] = body.wf_model
+        if body.wf_threads is not None:
+            s["wf_threads"] = max(0, min(64, body.wf_threads))
+        if body.bazarr_url is not None:
+            s["bazarr_url"] = body.bazarr_url.strip().rstrip("/")
+        if body.bazarr_key is not None:
+            s["bazarr_key"] = body.bazarr_key.strip()
         if body.new_marker_key:
             s["marker_api_key"] = secrets.token_urlsafe(24)
     save_store()
@@ -1064,6 +1095,11 @@ def post_settings(body: SettingsIn):
             tmdb.get("/configuration")
         except TMDBError as e:
             raise HTTPException(400, str(e))
+    if body.bazarr_key or (body.bazarr_url and setting("bazarr_key")):
+        try:
+            wf.bazarr("GET", "system/status")
+        except ValueError as e:
+            raise HTTPException(400, f"Saved, but {e}")
     if body.lidarr_url is not None or body.lidarr_key:
         sources._lidarr["artists"] = None
         if setting("lidarr_url") and setting("lidarr_key"):
@@ -1098,6 +1134,184 @@ def markers_all():
         if i or c:
             out[p] = {**(i or {"start": None, "end": None, "source": None}), "credits": c}
     return {"markers": out}
+
+
+# ------------------------------------------------------------------ word filter
+def movie_meta(it):
+    """Title, year and IMDb id for a movie's .mcf file."""
+    m = match_of(it["id"])
+    return {"title": m.get("title") or it.get("guess_title"), "year": m.get("year") or it.get("guess_year"),
+            "imdb": (it.get("ids") or {}).get("imdb")}
+
+
+def wf_movie(item_id):
+    it = get_item(item_id)
+    if it["kind"] != "movie":
+        raise HTTPException(400, "The word filter is for movies")
+    return it
+
+
+def wf_call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/wf/movies")
+def wf_movies():
+    with lock:
+        movies = [it for it in index["items"].values() if it["kind"] == "movie"]
+    rows = wf.rows(movies)
+    rows.sort(key=lambda r: (r["category"].lower(), r["name"].lower()))
+    return {"movies": rows, "status": wf.status()}
+
+
+@app.get("/api/wf/movie")
+def wf_detail(id: str, fresh: bool = False):
+    return wf.detail(wf_movie(id), fresh)
+
+
+@app.get("/api/wf/words")
+def wf_words():
+    return {"groups": wf.word_groups()}
+
+
+class WordGroups(BaseModel):
+    groups: list[dict]
+
+
+@app.put("/api/wf/words")
+def wf_set_words(body: WordGroups):
+    return {"groups": wf.set_groups(body.groups)}
+
+
+class WfSource(BaseModel):
+    id: str
+    source: str
+
+
+@app.post("/api/wf/source")
+def wf_source(body: WfSource):
+    it = wf_movie(body.id)
+    if not any(s["key"] == body.source and s["usable"] for s in wf.sources(it)):
+        raise HTTPException(400, "That subtitle source can't be used")
+    wf.enqueue("load", it["id"], item=it, source=body.source)
+    return {"ok": True}
+
+
+class WfGroups(BaseModel):
+    id: str
+    groups: list[str] | None = None     # None: use the groups switched on in the word list
+
+
+@app.post("/api/wf/groups")
+def wf_movie_groups(body: WfGroups):
+    wf_movie(body.id)
+    wf.update(body.id, groups=body.groups)
+    return {"ok": True}
+
+
+class WfIds(BaseModel):
+    ids: list[str]
+
+
+@app.post("/api/wf/process")
+def wf_process(body: WfIds):
+    n = 0
+    for i in body.ids:
+        it = index["items"].get(i)
+        if it and it["kind"] == "movie":
+            n += wf.enqueue("process", i, item=it)
+    return {"queued": n}
+
+
+class WfCues(BaseModel):
+    id: str
+    cues: list[list]
+
+
+@app.post("/api/wf/cues")
+def wf_cues(body: WfCues):
+    wf_movie(body.id)
+    w = wf_call(wf.save_cues, body.id, body.cues)
+    return {"version": w["version"], "count": len(w["cues"])}
+
+
+class WfShift(BaseModel):
+    id: str
+    seconds: float
+    from_index: int = 0
+
+
+@app.post("/api/wf/shift")
+def wf_shift(body: WfShift):
+    wf_movie(body.id)
+    wf_call(wf.shift, body.id, body.seconds, body.from_index)
+    return {"ok": True}
+
+
+class WfHit(BaseModel):
+    id: str
+    index: int
+    mute: bool | None = None
+    start: float | None = None
+    end: float | None = None
+
+
+@app.post("/api/wf/hit")
+def wf_hit(body: WfHit):
+    wf_movie(body.id)
+    return wf_call(wf.set_hit, body.id, body.index, body.mute, body.start, body.end)
+
+
+class WfPublish(BaseModel):
+    id: str
+    keep_other: bool = True
+
+
+@app.post("/api/wf/publish")
+def wf_publish(body: WfPublish):
+    return wf_call(wf.publish, wf_movie(body.id), body.keep_other)
+
+
+class WfId(BaseModel):
+    id: str
+    overwrite: bool = False
+
+
+@app.post("/api/wf/unpublish")
+def wf_unpublish(body: WfId):
+    wf_call(wf.unpublish, wf_movie(body.id))
+    return {"ok": True}
+
+
+@app.post("/api/wf/save-srt")
+def wf_save_srt(body: WfId):
+    return wf_call(wf.save_srt, wf_movie(body.id), body.overwrite)
+
+
+@app.post("/api/wf/bazarr-search")
+def wf_bazarr_search(body: WfId):
+    it = wf_movie(body.id)
+    wf_call(wf.bazarr_search, it)
+    note(f"Word filter: asked Bazarr to look for subtitles for {it['name']}", it["id"])
+    return {"ok": True}
+
+
+@app.get("/api/wf/clip")
+def wf_clip(id: str, start: float, end: float, muted: bool = False):
+    data = wf_call(wf.clip, wf_movie(id), start, end, muted)
+    return Response(data, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/filters/{name}")
+def filter_file(name: str):
+    """The .mcf files, for Rivulet's Content Filtering "list source" (http://<curator>/filters/)."""
+    f = (wf.filters_dir / name) if wf else None
+    if not f or "/" in name or name.startswith(".") or not f.is_file():
+        raise HTTPException(404)
+    return FileResponse(f, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/manifest.webmanifest")

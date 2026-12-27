@@ -235,6 +235,73 @@ def test_clip():
     assert data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3"), data[:4]
 
 
+def test_scenes():
+    """Scene skips: read from the file, switched and edited here, published; hints from the subtitles."""
+    cues = [[100.0, 102.0, "Come to bed."], [104.0, 105.0, "[MOANING]"], [130.0, 131.0, "(bed creaking)"],
+            [500.0, 502.0, "Nice weather."], [900.0, 901.0, "[sighs]"], [1500.0, 1502.0, "Are you having sex? Sex!"]]
+    hints, tags = wfm.scene_hints(cues)
+    assert tags
+    assert [(h["start"], h["end"], h["score"]) for h in hints] == [(85.0, 146.0, 7), (1485.0, 1517.0, 3)], hints
+    assert hints[1]["lines"][0][2] == [[8, 18], [20, 23]]               # "having sex" and "Sex", merged spans
+    assert wfm.scene_hints([[1.0, 2.0, "Hello there."]]) == ([], False)
+
+    f = wf.filter_file(ITEM)
+    d = wf.detail(ITEM)
+    skips = d["skips"]
+    assert [(x["start"], x["end"], x["spans"][0][:3], x["on"]) for x in skips] == [(11.0, 12.0, ["sex", "high", "both"], True)]
+    assert d["skip_cats"][0][0] == "sex" and d["hints"] == [] and d["hint_tags"] is False
+
+    # Switch the file's skip off and add one: only the new one is published; the old one stays listed, off.
+    first = skips[0]
+    new = {"start": 2.0, "end": 4.5, "spans": [["toplessness", "high", "both", "sunbathing"], ["bareButtocks", "medium", "both", ""]]}
+    wf.set_skips(ITEM, [{**first, "on": False}, new], duration=14)
+    assert wf.rows([ITEM])[0]["state"] == "ready" and wf.rows([ITEM])[0]["skips_on"] == 1
+    r = wf.publish(ITEM)
+    assert r["skips"] == 1
+    text = f.read_text()
+    assert "00:00:02.000 --> 00:00:04.500\ntoplessness=high=both # sunbathing\nbareButtocks=medium=both\n" in text, text
+    assert "sex=high=both" not in text
+    listed = wf.detail(ITEM)["skips"]
+    assert [(x["start"], x["on"]) for x in listed] == [(2.0, True), (11.0, False)]
+    assert listed[1]["id"] == first["id"]
+
+    # Bad edits are refused.
+    for bad in ({"start": 5, "end": 4, "spans": [["sex"]]}, {"start": 1, "end": 2, "spans": []},
+                {"start": 1, "end": 2, "spans": [["sex scene", "high", "both"]]}, {"start": 1, "end": 30, "spans": [["sex"]]}):
+        try:
+            wf.set_skips(ITEM, [bad], duration=14)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    # Notes can't break the file.
+    out = wf.set_skips(ITEM, listed + [{"start": 6, "end": 7, "spans": [["nudity", "x", "y", "two\nlines --> here"]]}], duration=14)
+    assert out[1]["spans"][0] == ["nudity", "high", "both", "two lines → here"]
+
+    # Rewritten by something else: its skips are read in again, switches kept by time, the off one still listed.
+    wf.publish(ITEM)
+    time.sleep(0.05)
+    f.write_text(f.read_text() + "\n00:00:08.000 --> 00:00:09.000\nviolence=high=both # fight\n")
+    got = [(x["start"], x["on"]) for x in wf.detail(ITEM)["skips"]]
+    assert got == [(2.0, True), (6.0, True), (8.0, True), (11.0, False)], got
+
+    # Hints: dismissed ones are remembered; one inside a skip is marked covered.
+    wf.save_cues(ITEM["id"], [[3.0, 4.0, "[moaning] Take your clothes off."], [12.5, 13.0, "[panting] [moaning]"]])
+    hints = wf.detail(ITEM)["hints"]
+    assert [(h["covered"], h["dismissed"]) for h in hints] == [(True, False)], hints
+    wf.dismiss_hint(ITEM["id"], hints[0]["key"])
+    assert wf.detail(ITEM)["hints"][0]["dismissed"]
+
+    # Frames and cuts.
+    jpg = wf.frame(ITEM, 3.0, 160)
+    assert jpg[:3] == b"\xff\xd8\xff" and wf.frame(ITEM, 3.0, 160) == jpg      # second time from the cache
+    cut = folder / "Cut (2020).mkv"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=red:s=64x64:d=3[a];color=c=blue:s=64x64:d=3[b];[a][b]concat=n=2:v=1",
+                    "-c:v", "libx264", str(cut)], check=True)
+    cuts = wf.shots({**ITEM, "file": "movies/Test (2020)/Cut (2020).mkv"}, 1.0, 5.0)
+    assert len(cuts) == 1 and abs(cuts[0] - 3.0) < 0.1, cuts
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

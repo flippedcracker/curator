@@ -14,9 +14,14 @@ How a movie is processed:
      mutes made by hand) are kept.
 
 Words only spoken without a subtitle line are not found: only flagged lines are re-heard.
+
+Scene skips (cues on the `both` or `video` channel) are listed with their own on/off switches and can be
+edited and added here; publishing writes the ones switched on. The subtitles also point at likely sex and
+nudity scenes (SDH tags such as [moaning], and words in the dialogue), as a list to check by eye.
 """
 
 import hashlib
+import secrets
 import json
 import logging
 import os
@@ -185,6 +190,94 @@ def atomic_write(p: Path, data: str):
     tmp.replace(p)
 
 
+# ------------------------------------------------------------------ scene skips
+# Categories offered for a skip, all from the MCF 1.1.0 spec. Rivulet files each under one of its switches:
+# the first six under Sex & Nudity, then Crude & Sexual Language, Violence, Drugs and Frightening.
+# (Rivulet ignores "kissing", so a kiss that must go is filed as "sex".)
+SKIP_CATS = [("sex", "Sex scene"), ("nudity", "Nudity"), ("toplessness", "Toplessness"),
+             ("bareButtocks", "Bare buttocks"), ("fullNudity", "Full nudity"), ("exposedGenitalia", "Exposed genitals"),
+             ("sexualDialogue", "Sexual talk"), ("violence", "Violence"), ("drugs", "Drugs"), ("fear", "Frightening")]
+SEVERITIES = ("low", "medium", "high")
+CHANNELS = ("both", "video", "audio")
+
+# What in the subtitles points at a sex or nudity scene, with a weight. Tags are the sound descriptions of
+# SDH subtitles, in [brackets] or (parentheses); the rest is dialogue.
+HINT_TAGS = [(re.compile(r"\bmoan|\borgasm|\bsexual|bed (?:creak|squeak|rock)|\bundress|\bclimax", re.I), 3),
+             (re.compile(r"\bkiss|\bmaking out|\bunzip|\bclothes (?:rustl|com)", re.I), 2),
+             (re.compile(r"\bpant|\bgasp|\bsigh|breath(?:ing|es) (?:heavily|hard)|\bgrunt|\bgiggl|\bpleasur", re.I), 1)]
+HINT_WORDS = [(re.compile(r"\b(?:naked|nude|nudity|topless|orgasm|condom|horny|"
+                          r"(?:have|having|had) sex|make love|making love|made love|"
+                          r"take (?:off )?your (?:clothes|shirt|top|bra|pants)|take it off|undress\w*)\b", re.I), 2),
+              (re.compile(r"\b(?:sex|sexy|boobs|tits|breasts|nipples?|bra|panties|underwear|strip\w*|"
+                          r"come to bed|in bed|bedroom|shower|kiss(?:es|ing)?)\b", re.I), 1)]
+TAG_RX = re.compile(r"[\[(]([^\])]{1,60})[\])]")
+HINT_GAP = 45        # hits closer than this (seconds) are one scene
+HINT_MIN = 3         # a scene needs this much weight to be listed
+HINT_PAD = 15        # seconds added before and after a scene's lines
+
+
+def scene_hints(cues):
+    """Likely sex and nudity scenes from the subtitle lines: [{"key", "start", "end", "score", "lines"}],
+    each line [start, text, [[a, b], ...] matched spans]. Also whether the subtitles describe sounds at all."""
+    hits, has_tags = [], False
+    for c in cues:
+        text = plain(c[2])
+        spans, score = [], 0
+        for m in TAG_RX.finditer(text):
+            has_tags = True
+            w = max((w for rx, w in HINT_TAGS if rx.search(m.group(1))), default=0)
+            if w:
+                spans.append([m.start(), m.end()])
+                score += w
+        tagless = TAG_RX.sub(lambda m: " " * len(m.group(0)), text)
+        for rx, w in HINT_WORDS:          # stronger first; a match is blanked so "having sex" isn't also "sex"
+            for m in rx.finditer(tagless):
+                spans.append([m.start(), m.end()])
+                score += w
+            tagless = rx.sub(lambda m: " " * len(m.group(0)), tagless)
+        if score:
+            merged = []
+            for a, b in sorted(spans):
+                if merged and a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            hits.append((c[0], c[1], text, merged, score))
+    scenes = []
+    for h in hits:
+        if scenes and h[0] - scenes[-1]["last"] <= HINT_GAP:
+            sc = scenes[-1]
+        else:
+            sc = {"first": h[0], "last": h[1], "score": 0, "lines": []}
+            scenes.append(sc)
+        sc["last"] = max(sc["last"], h[1])
+        sc["score"] += h[4]
+        sc["lines"].append([h[0], h[2], h[3]])
+    out = [{"key": f"{sc['first']:.1f}", "start": round(max(0.0, sc["first"] - HINT_PAD), 3),
+            "end": round(sc["last"] + HINT_PAD, 3), "score": sc["score"], "lines": sc["lines"][:12],
+            "more": max(0, len(sc["lines"]) - 12)}
+           for sc in scenes if sc["score"] >= HINT_MIN]
+    return out, has_tags
+
+
+def skip_from_cue(c):
+    """A non-mute cue of a filter file as a skip: spans [[category, severity, channel, note]]."""
+    spans = []
+    for line in c["lines"]:
+        body, _, note = line.partition("#")
+        parts = [x.strip() for x in body.strip().split("=")]
+        if not parts or not parts[0] or parts[0] == "channel":
+            continue
+        spans.append([parts[0], parts[1] if len(parts) > 1 and parts[1] else "high",
+                      parts[2] if len(parts) > 2 and parts[2] else "both", note.strip()])
+    return {"id": secrets.token_hex(4), "start": round(c["start"], 3), "end": round(c["end"], 3),
+            "spans": spans, "on": True} if spans else None
+
+
+def skip_lines(sk):
+    return [f"{cat}={sev}={ch}" + (f" # {note}" if note else "") for cat, sev, ch, note in sk["spans"]]
+
+
 # ------------------------------------------------------------------ MCF files
 def parse_mcf(text):
     """-> {"start", "end", "cues": [{"start", "end", "lines": [...], "mute": bool, "ours": bool}]}"""
@@ -256,6 +349,7 @@ class WordFilter:
         self.backup_dir = self.dir / "backup"
         self.models_dir = Path(os.environ.get("WHISPER_MODELS_DIR") or cache_dir / "whisper")
         self.probe_file = cache_dir / "wordfilter-probe.json"
+        self.frames_dir = cache_dir / "frames"
         self.setting, self.note = setting, note
         self.movie_items = movie_items       # () -> [movie item]
         self.movie_meta = movie_meta         # item -> {"title", "year", "imdb"}
@@ -917,6 +1011,130 @@ class WordFilter:
             st["changed_at"] = time.time()
         self._save_movies()
 
+    def sync_skips(self, it):
+        """The filter's scene skips, each with its own on/off switch, read from the file whenever something
+        other than this Curator wrote it last (the family-filter skill, say). Skips switched off here, and so
+        left out of the file, stay listed as off."""
+        st = self.state(it["id"])
+        parsed, mtime = self._parsed(it)
+        if "skips" in st and mtime in (st.get("published_mtime"), st.get("skips_mtime")):
+            return st["skips"]      # the file hasn't changed since Curator wrote or last read it
+        old = st.get("skips") or []
+        by_time = {(round(x["start"], 3), round(x["end"], 3)): x for x in old}
+        skips = []
+        for c in (parsed or {}).get("cues", []):
+            if c["mute"]:
+                continue
+            sk = skip_from_cue(c)
+            if not sk:
+                continue
+            prev = by_time.get((sk["start"], sk["end"]))
+            if prev:
+                sk["id"] = prev["id"]
+            skips.append(sk)
+        have = {x["id"] for x in skips}
+        skips += [x for x in old if not x["on"] and x["id"] not in have]
+        skips.sort(key=lambda x: x["start"])
+        with self.lock:
+            st["skips"] = skips
+            st["skips_mtime"] = mtime
+        self._save_movies()
+        return skips
+
+    def set_skips(self, it, skips, duration=None):
+        """Replace the movie's scene skips with an edited list (each {"id"?, "start", "end", "spans", "on"})."""
+        clean = []
+        for x in skips:
+            try:
+                start, end = round(float(x["start"]), 3), round(float(x["end"]), 3)
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Every skip needs a start and an end")
+            if not 0 <= start < end:
+                raise ValueError(f"The skip at {stamp(start)}: the end must be after the start")
+            if duration and end > duration + 1:
+                raise ValueError(f"The skip at {stamp(start)} ends after the movie does ({stamp(duration)})")
+            spans = []
+            for sp in x.get("spans") or []:
+                cat, sev, ch, note = (list(sp) + ["", "", "", ""])[:4]
+                cat, note = str(cat).strip(), re.sub(r"\s+", " ", str(note)).replace("-->", "→").strip()
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", cat):
+                    raise ValueError(f"The skip at {stamp(start)}: “{cat}” isn't a category")
+                spans.append([cat, sev if sev in SEVERITIES else "high", ch if ch in CHANNELS else "both", note[:200]])
+            if not spans:
+                raise ValueError(f"The skip at {stamp(start)} needs a category")
+            sid = str(x.get("id") or "")
+            clean.append({"id": sid if re.fullmatch(r"[0-9a-f]{8}", sid) else secrets.token_hex(4),
+                          "start": start, "end": end, "spans": spans, "on": bool(x.get("on", True))})
+        clean.sort(key=lambda x: x["start"])
+        with self.lock:
+            st = self.state(it["id"])
+            st["skips"] = clean
+            st["changed_at"] = time.time()
+        self._save_movies()
+        return clean
+
+    def dismiss_hint(self, item_id, key, dismissed=True):
+        with self.lock:
+            st = self.state(item_id)
+            keys = set(st.get("dismissed_hints") or [])
+            (keys.add if dismissed else keys.discard)(key)
+            st["dismissed_hints"] = sorted(keys)
+        self._save_movies()
+
+    def hints(self, it, skips):
+        """scene_hints for the working subtitles, marked dismissed, or covered when a skip already overlaps."""
+        w = self.working(it["id"])
+        if not w:
+            return None, False
+        found, has_tags = scene_hints(w["cues"])
+        gone = set(self.state(it["id"]).get("dismissed_hints") or [])
+        for h in found:
+            h["dismissed"] = h["key"] in gone
+            h["covered"] = any(x["on"] and x["start"] < h["end"] and h["start"] < x["end"] for x in skips)
+        return found, has_tags
+
+    def frame(self, it, t, width=240):
+        """One frame of the movie at t seconds, as JPEG bytes (cached)."""
+        f = self.video(it)
+        width = max(80, min(int(width), 640))
+        st = f.stat()
+        key = hashlib.sha1(f"{f}|{st.st_mtime_ns}|{t:.3f}|{width}".encode()).hexdigest()
+        out = self.frames_dir / f"{key}.jpg"
+        if out.exists():
+            return out.read_bytes()
+        r = subprocess.run(NICE + ["ffmpeg", "-loglevel", "error", "-nostdin", "-ss", f"{max(0.0, t):.3f}", "-i", str(f),
+                                   "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "5", "-f", "image2",
+                                   "-c:v", "mjpeg", "pipe:1"], capture_output=True, timeout=60)
+        if r.returncode or not r.stdout:
+            raise ValueError("ffmpeg couldn't read a frame there")
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".tmp")
+        tmp.write_bytes(r.stdout)
+        tmp.replace(out)
+        self._prune_frames()
+        return r.stdout
+
+    def _prune_frames(self, keep=3000):
+        try:
+            files = sorted(self.frames_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
+        except OSError:
+            return
+        for p in files[:max(0, len(files) - keep)]:
+            p.unlink(missing_ok=True)
+
+    def shots(self, it, t0, t1):
+        """Times of the shot changes (cuts) between t0 and t1 (at most 20 s), for starting a skip on one."""
+        t0 = max(0.0, t0)
+        t1 = min(t1, t0 + 20)
+        if t1 <= t0:
+            return []
+        r = subprocess.run(NICE + ["ffmpeg", "-nostdin", "-hide_banner", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}",
+                                   "-i", str(self.video(it)), "-map", "0:v:0", "-an",
+                                   "-vf", "scale=320:-2,select='gt(scene,0.3)',showinfo", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=120)
+        cuts = [round(t0 + float(m.group(1)), 3) for m in re.finditer(r"pts_time:\s*([0-9.]+)", r.stderr or "")]
+        return sorted(set(cuts))
+
     def existing(self, it):
         parsed, _ = self._parsed(it)
         f = self.filter_file(it)
@@ -936,9 +1154,11 @@ class WordFilter:
         if not dur:
             raise ValueError("Couldn't read the movie's length")
         other = self.sync_other(it)
+        skips = self.sync_skips(it)
         parsed, _ = self._parsed(it)
         parsed = parsed or {"start": None, "end": None, "cues": []}
-        cues = [(c["start"], c["end"], c["lines"]) for c in parsed["cues"] if not c["mute"]]
+        cues = [(x["start"], min(x["end"], dur), skip_lines(x)) for x in skips if x["on"] and x["start"] < dur]
+        n_skips = len(cues)
         cues += [(o["start"], o["end"], [f"swearing=high=audio # {o['label']}"]) for o in other if o["on"] and keep_other]
         ranges = self.word_ranges(item_id)
         for s, e, words in ranges:
@@ -946,7 +1166,7 @@ class WordFilter:
             if s < e:
                 cues.append((s, e, [f"swearing=high=audio # {', '.join(words)} {OURS}"]))
         f = self.filter_file(it)
-        mutes = sum(1 for c in cues if c[2][0].split("=")[2].split()[0] == "audio")
+        mutes = len(cues) - n_skips
         if not cues:
             f.unlink(missing_ok=True)       # nothing left to skip or mute: no filter
             mtime = None
@@ -957,9 +1177,9 @@ class WordFilter:
             atomic_write(f, build_mcf(meta, start, end, cues))
             mtime = f.stat().st_mtime
         self.update(item_id, published_at=time.time(), published_mtime=mtime, published_mutes=mutes, error=None)
-        self.note(f"Word filter: {it['name']}: published {mutes} mutes to filters/{f.name}"
-                  if cues else f"Word filter: {it['name']}: every mute is off, so filters/{f.name} was removed", item_id)
-        return {"file": f.name if cues else None, "mutes": mutes, "cues": len(cues)}
+        self.note(f"Word filter: {it['name']}: published {mutes} mutes and {n_skips} scene skips to filters/{f.name}"
+                  if cues else f"Word filter: {it['name']}: every mute and skip is off, so filters/{f.name} was removed", item_id)
+        return {"file": f.name if cues else None, "mutes": mutes, "skips": n_skips, "cues": len(cues)}
 
     def clip(self, it, start, end, muted):
         """An mp3 of part of the movie's audio, optionally with the mutes applied."""
@@ -1022,11 +1242,12 @@ class WordFilter:
                  else "published" if published and published >= changed
                  else "ready" if hits is not None or st.get("changed_at") else "new")
         other = st.get("other") or []
+        skips = st.get("skips") or []
         return {"id": it["id"], "name": it["name"], "category": it["category"], "file": it["file"],
                 "subs": self.subs_summary(it), "state": state, "error": st.get("error"),
                 "hits": None if hits is None else sum(1 for h in hits if h.get("mute")),
                 "estimated": sum(1 for h in hits or [] if h["how"] == "estimated" and h.get("mute")),
-                "other_on": sum(o["on"] for o in other), "other_off": sum(not o["on"] for o in other),
+                "other_on": sum(o["on"] for o in other), "other_off": sum(not o["on"] for o in other), "skips_on": sum(x["on"] for x in skips),
                 "has_filter": Path(it["file"]).stem + ".mcf" in filters}
 
     def rows(self, items):
@@ -1048,6 +1269,8 @@ class WordFilter:
                 if f:
                     flags[i] = [[a, b, g] for a, b, g in f]
         other = self.sync_other(it)
+        skips = self.sync_skips(it)
+        hints, hint_tags = self.hints(it, skips)
         old = self.existing(it)
         p = self.probe(it) or {}
         audio = self._audio_stream(p)
@@ -1058,4 +1281,5 @@ class WordFilter:
                 "published_at": st.get("published_at"), "existing": old, "job": self.job_of(it["id"]),
                 "duration": p.get("duration"), "centre": bool(audio and audio["channels"] >= 6),
                 "other": other, "mutes": [[s, e, ws] for s, e, ws in self.mute_ranges(it["id"])],
+                "skips": skips, "skip_cats": SKIP_CATS, "hints": hints, "hint_tags": hint_tags,
                 "unpublished": bool(st.get("changed_at") and (st.get("published_at") or 0) < st["changed_at"])}

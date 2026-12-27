@@ -197,6 +197,19 @@
                      padding: 4px 8px; resize: vertical; display: block; }
   .wfcues tr.flag td:first-child { box-shadow: inset 3px 0 var(--accent); }
   .wfcues button.wfline { height: 30px; padding: 0 9px; }
+  .wfsked { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; margin-top: 10px; display: grid; gap: 8px; }
+  .wfsked label { display: inline-flex; gap: 6px; align-items: center; }
+  .wfstrip-h { font-size: 12px; color: var(--dim); margin-top: 4px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .wfstrip { display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 4px; }
+  .wffr { margin: 0; flex: none; width: 160px; text-align: center; font: 11px ui-monospace, Menlo, monospace; color: var(--dim); }
+  .wfstrip[data-edge] .wffr { cursor: pointer; }
+  .wffr img { width: 160px; aspect-ratio: 16 / 9; object-fit: contain; background: #000; display: block; border-radius: 3px; border: 3px solid transparent; }
+  .wffr.in img { border-color: var(--bad); }
+  .wfstrip[data-edge] .wffr:hover img { border-color: var(--accent); }
+  .wfhint { border-top: 1px solid #22262d; padding: 8px 0; }
+  .wfhint .sub { margin-top: 4px; }
+  .wfhint button { height: 28px; }
+  #wfScenesCard h3 + p { margin-top: 0; }
   progress { width: 140px; height: 8px; vertical-align: middle; accent-color: var(--accent); }
   @media (max-width: 700px) { .hide-sm { display: none; } .toolbar input[type=search] { width: 100%; } }
 </style>
@@ -208,7 +221,7 @@
     <button data-tab="movie" class="on">Movies</button>
     <button data-tab="show">TV shows</button>
     <button data-tab="artist">Music</button>
-    <button data-tab="wf">Word filter</button>
+    <button data-tab="wf">Content filter</button>
     <button data-tab="activity">Activity</button>
     <button data-tab="settings">Settings</button>
   </nav>
@@ -324,6 +337,7 @@
         <div class="card2" id="wfWordsCard"></div>
       </div>
       <div class="card2" id="wfHitsCard" hidden></div>
+      <div class="card2" id="wfScenesCard"></div>
       <div class="card2" id="wfPubCard"></div>
       <div class="card2" id="wfEditCard"></div>
       <audio id="wfAudio" preload="none"></audio>

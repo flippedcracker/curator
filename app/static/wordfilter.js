@@ -106,7 +106,7 @@ function wfRender() {
       <td><span class="b ${sc}">${sl}</span></td>
       <td>${r.hits == null && !r.other_on && !r.other_off ? `<span class="sub">–</span>`
         : `${(r.hits || 0) + r.other_on} on${r.estimated ? ` <span class="sub">(${r.estimated} estimated)</span>` : ""}`}</td>
-      <td><span class="b ${tc}" title="${esc(r.error || "")}">${tl}</span>${r.has_filter && r.state !== "published" ? `<span class="b info">Has a filter</span>` : ""}</td></tr>`;
+      <td><span class="b ${tc}" title="${esc(r.error || "")}">${tl}</span>${r.has_filter && r.state !== "published" ? `<span class="b info">Has a filter</span>` : ""}${r.skips_on ? `<span class="b info">${r.skips_on} scene skip${r.skips_on === 1 ? "" : "s"}</span>` : ""}</td></tr>`;
   }).join("") || `<tr><td colspan="6" class="sub">No movies match.</td></tr>`;
   $("#wfMore").hidden = rows.length <= wf.limit;
   $("#wfSelCount").textContent = `${wf.sel.size} selected`;
@@ -296,13 +296,172 @@ function wfRenderMutes() {
   else if (ex) p += `<p style="margin:0 0 8px"><a href="/filters/${encodeURIComponent(ex.file)}" target="_blank" rel="noopener">filters/${esc(ex.file)}</a>
       has ${ex.mutes} mute(s) and ${ex.skips.length} scene skip(s).</p>`;
   else p += `<p class="sub" style="margin:0 0 8px">No filter for this movie yet.</p>`;
-  if (ex?.skips?.length) p += `<p class="sub" style="margin:0 0 8px">Scene skips are kept as they are: ${ex.skips.map(k => `${wfT(k.start)}–${wfT(k.end)} ${esc(k.label)}`).join("; ")}.</p>`;
   const pending = d.unpublished || r.state === "ready";
-  p += `<div class="row-flex"><button class="primary" id="wfPub" ${all.length || ex ? "" : "disabled"}>Publish filter</button>
+  p += `<div class="row-flex"><button class="primary" id="wfPub" ${all.length || ex || d.skips?.length ? "" : "disabled"}>Publish filter</button>
         <span class="${pending ? "state-review" : "sub"}">${pending ? "Changes here aren't in the filter file until you publish."
           : d.published_at ? `Published ${new Date(d.published_at * 1000).toLocaleString()}.` : ""}</span></div>`;
   $("#wfPubCard").innerHTML = p;
+  wfRenderScenes();
 }
+
+// ------------------------------------------------------------ scene skips
+const wfLen = s => s < 60 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")} min`;
+function wfCatLabel(c) { return (wf.d.skip_cats.find(x => x[0] === c) || [c, c])[1]; }
+function wfRenderScenes() {
+  const d = wf.d, skips = d.skips || [], ed = wf.skipEdit?.movie === d.row.id ? wf.skipEdit : null;
+  const on = skips.filter(x => x.on).length;
+  let h = `<h3>Scene skips · ${on} on${skips.length > on ? ` · ${skips.length - on} off` : ""}</h3>`;
+  if (skips.length) {
+    h += `<table class="wfhits"><thead><tr><th>On</th><th>Time</th><th>Length</th><th>What</th><th></th></tr></thead><tbody>` +
+      skips.map(x => { const sp = x.spans[0];
+        return `<tr class="${x.on ? "" : "kept"}" data-sid="${esc(x.id)}">
+          <td><input type="checkbox" class="chk wfskon" ${x.on ? "checked" : ""}></td>
+          <td class="mono">${wfT(x.start)} – ${wfT(x.end)}</td><td class="mono">${wfLen(x.end - x.start)}</td>
+          <td>${esc(wfCatLabel(sp[0]))}${x.spans.length > 1 ? ` <span class="sub">+ ${x.spans.slice(1).map(z => esc(wfCatLabel(z[0]))).join(", ")}</span>` : ""}
+            ${sp[2] === "audio" ? ` <span class="b info">sound only</span>` : ""}${sp[3] ? `<div class="sub">${esc(sp[3])}</div>` : ""}</td>
+          <td class="nowrap"><button class="wfskedit">Edit</button></td></tr>`; }).join("") + `</tbody></table>`;
+  } else h += `<p class="sub">No scene skips in this movie's filter yet.</p>`;
+  if (ed) h += wfSkipEditor(ed);
+  else h += `<div class="row-flex" style="margin-top:8px"><button id="wfSkAdd">Add a skip…</button></div>`;
+
+  h += `<h3 style="margin-top:20px">Possible scenes, from the subtitles</h3>`;
+  if (d.hints == null) h += `<p class="sub">Load subtitles (in the Subtitles card above) to look for them.</p>`;
+  else {
+    const open = d.hints.filter(x => !x.dismissed && !x.covered), rest = d.hints.filter(x => x.dismissed || x.covered);
+    if (!d.hint_tags) h += `<p class="state-review">These subtitles don't describe sounds, so only what's said is checked. SDH subtitles (marked SDH above) find more.</p>`;
+    if (!open.length) h += `<p class="sub">${d.hints.length ? "Nothing left to check." : "Nothing in the subtitles points at a scene."}</p>`;
+    h += open.map(wfHintHtml).join("");
+    if (rest.length) {
+      const cov = rest.filter(x => x.covered && !x.dismissed).length, dis = rest.filter(x => x.dismissed).length;
+      h += `<p class="sub">${[cov ? `${cov} already inside a skip` : "", dis ? `${dis} marked not a scene` : ""].filter(Boolean).join(" · ")}
+        · <button class="link" id="wfHintAll">${wf.allHints ? "Hide them" : "Show them"}</button></p>`;
+      if (wf.allHints) h += rest.map(wfHintHtml).join("");
+    }
+    h += `<p class="sub" style="margin-bottom:0">Found from sound tags like [moaning] and words like “naked” or “in bed”: somewhere to look, not a check.
+      Nudity nobody talks about isn't found this way.</p>`;
+  }
+  $("#wfScenesCard").innerHTML = h;
+}
+function wfHintHtml(x) {
+  const [lc, ll] = x.score >= 6 ? ["no", "Likely"] : ["part", "Possible"];
+  return `<div class="wfhint" data-key="${esc(x.key)}">
+    <div class="row-flex"><b class="mono">${wfT(x.start)} – ${wfT(x.end)}</b> <span class="b ${lc}">${ll}</span>
+      ${x.covered ? `<span class="b ok">Inside a skip</span>` : ""}${x.dismissed ? `<span class="b info">Not a scene</span>` : ""}
+      <span class="spacer"></span><button class="wfhlook" title="Open it in the skip editor, with frames to see what's there">Look</button>
+      <button class="wfhdis">${x.dismissed ? "Bring back" : "Not a scene"}</button></div>
+    <div class="sub">${x.lines.map(l => `<span class="mono">${wfT(l[0])}</span> ${wfMark(l[1], l[2])}`).join("<br>")}${x.more ? `<br>…and ${x.more} more line(s)` : ""}</div></div>`;
+}
+function wfFrames(ts, cls) {
+  return ts.filter(t => t >= 0).map(t => `<figure class="wffr ${cls(t)}" data-t="${t.toFixed(3)}">
+    <img loading="lazy" alt="" src="/api/wf/frame?id=${encodeURIComponent(wf.d.row.id)}&t=${t.toFixed(3)}&w=320"><figcaption>${wfT(t)}</figcaption></figure>`).join("");
+}
+function wfSkipEditor(ed) {
+  const x = ed.draft, sp = x.spans[0], step = wf.frameStep || 1, cats = [...wf.d.skip_cats];
+  if (!cats.some(c => c[0] === sp[0])) cats.push([sp[0], sp[0]]);
+  const around = t => [-3, -2, -1, 0, 1, 2, 3].map(k => +(t + k * step).toFixed(3));
+  const len = x.end - x.start, inside = len > 0 ? [...Array(7)].map((_, k) => x.start + len * (k + 0.5) / 7) : [];
+  return `<div class="wfsked" id="wfSked">
+    <div class="row-flex"><b>${ed.id ? "Edit skip" : "New skip"}</b><span class="spacer"></span>
+      <label>Frames every <select id="wfSkStep">${[[1, "1 s"], [0.5, "½ s"], [0.25, "¼ s"], [0.1, "0.1 s"]].map(([v, l]) => `<option value="${v}" ${v === step ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
+    <div class="row-flex">
+      <label>From <input type="text" id="wfSkS" class="mono" value="${wfT(x.start)}" style="width:118px"></label>
+      <button id="wfSnapS" title="Move the start to the nearest shot change, so the jump looks clean">Snap to cut</button>
+      <label>to <input type="text" id="wfSkE" class="mono" value="${wfT(x.end)}" style="width:118px"></label>
+      <button id="wfSnapE" title="Move the end to the nearest shot change">Snap to cut</button>
+      <span class="sub">${len > 0 ? wfLen(len) : "the end must be after the start"}</span></div>
+    <div class="row-flex">
+      <select id="wfSkCat">${cats.map(([v, l]) => `<option value="${esc(v)}" ${v === sp[0] ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+      <select id="wfSkSev" title="How strong: Rivulet can be set to act only on stronger ones">${["low", "medium", "high"].map(v => `<option ${v === sp[1] ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <select id="wfSkCh"><option value="both" ${sp[2] !== "audio" ? "selected" : ""}>Skip the scene</option><option value="audio" ${sp[2] === "audio" ? "selected" : ""}>Mute the sound only</option></select>
+      <input type="text" id="wfSkNote" placeholder="What happens (a note for later)" value="${esc(sp[3] || "")}" style="flex:1;min-width:200px"></div>
+    ${x.spans.length > 1 ? `<p class="sub" style="margin:0">Also filed as ${x.spans.slice(1).map(z => esc(wfCatLabel(z[0]))).join(", ")} (kept).</p>` : ""}
+    <div class="wfstrip-h">Start · click the first frame to skip <span id="wfCutsS"></span></div>
+    <div class="wfstrip" data-edge="s">${wfFrames(around(x.start), t => t >= x.start && t < x.end ? "in" : "")}</div>
+    <div class="wfstrip-h">Inside the skip</div>
+    <div class="wfstrip">${wfFrames(inside, () => "in")}</div>
+    <div class="wfstrip-h">End · click the first frame to show again <span id="wfCutsE"></span></div>
+    <div class="wfstrip" data-edge="e">${wfFrames(around(x.end), t => t >= x.start && t < x.end ? "in" : "")}</div>
+    <div class="row-flex"><button class="primary" id="wfSkSave" ${len > 0 ? "" : "disabled"}>Save skip</button><button id="wfSkCancel">Cancel</button>
+      ${ed.id ? `<button id="wfSkDel">Delete skip</button>` : ""}<span class="sub">Frames with a red edge are skipped. Saved skips go into the filter file when you publish.</span></div></div>`;
+}
+function wfEditSkip(draft, id = null) {
+  wf.skipEdit = {movie: wf.d.row.id, id, draft: JSON.parse(JSON.stringify(draft))};
+  wfRenderScenes();
+  $("#wfSked")?.scrollIntoView({block: "nearest", behavior: "smooth"});
+}
+async function wfSaveSkips(skips, msg) {
+  const id = wf.d.row.id;
+  const r = await api("/api/wf/skips", {method: "POST", body: {id, skips}});
+  wf.d.skips = r.skips; wf.d.unpublished = true;
+  if (msg) toast(msg);
+  await wfOpen(id);
+}
+async function wfSnap(edge) {
+  const x = wf.skipEdit.draft, t = edge === "s" ? x.start : x.end, box = $(edge === "s" ? "#wfCutsS" : "#wfCutsE");
+  box.innerHTML = `<span class="sub">looking for cuts…</span>`;
+  const r = await api(`/api/wf/shots?id=${encodeURIComponent(wf.d.row.id)}&start=${(t - 4).toFixed(3)}&end=${(t + 4).toFixed(3)}`);
+  if (!r.cuts.length) { box.innerHTML = `<span class="sub">no cut within 4 s</span>`; return; }
+  const best = r.cuts.reduce((a, b) => Math.abs(b - t) < Math.abs(a - t) ? b : a);
+  x[edge === "s" ? "start" : "end"] = best;
+  wfRenderScenes();
+  $(edge === "s" ? "#wfCutsS" : "#wfCutsE").innerHTML = `<span class="sub">cuts near here:</span> ` +
+    r.cuts.map(c => `<button class="link wfcut" data-edge="${edge}" data-t="${c}">${wfT(c)}</button>`).join(" ");
+}
+function wfDraftFromInputs() {
+  const x = wf.skipEdit?.draft; if (!x || !$("#wfSked")) return x;
+  const a = wfParseT($("#wfSkS").value), b = wfParseT($("#wfSkE").value);
+  if (a >= 0) x.start = a; if (b >= 0) x.end = b;
+  x.spans[0] = [$("#wfSkCat").value, $("#wfSkSev").value, $("#wfSkCh").value, $("#wfSkNote").value.trim()];
+  return x;
+}
+$("#wfScenesCard").addEventListener("click", async e => {
+  const t = e.target, d = wf.d; if (!d) return;
+  const skips = d.skips || [];
+  try {
+    if (t.id === "wfSkAdd") {
+      const at = skips.length ? skips[skips.length - 1].end + 60 : 600;
+      wfEditSkip({start: at, end: at + 30, spans: [["sex", "high", "both", ""]], on: true});
+    } else if (t.classList.contains("wfskedit")) {
+      const x = skips.find(z => z.id === t.closest("tr").dataset.sid); wfEditSkip(x, x.id);
+    } else if (t.id === "wfSkCancel") { wf.skipEdit = null; wfRenderScenes(); }
+    else if (t.id === "wfSkSave") {
+      const x = wfDraftFromInputs(), ed = wf.skipEdit;
+      if (!(x.end > x.start)) { toast("The end must be after the start"); return; }
+      const list = ed.id ? skips.map(z => z.id === ed.id ? {...x, id: ed.id} : z) : [...skips, x];
+      wf.skipEdit = null;
+      await wfSaveSkips(list, "Skip saved");
+    } else if (t.id === "wfSkDel") {
+      if (!confirm("Delete this skip? (To keep it but not use it, switch it off instead.)")) return;
+      const ed = wf.skipEdit; wf.skipEdit = null;
+      await wfSaveSkips(skips.filter(z => z.id !== ed.id), "Skip deleted");
+    } else if (t.id === "wfSnapS" || t.id === "wfSnapE") { wfDraftFromInputs(); await wfSnap(t.id === "wfSnapS" ? "s" : "e"); }
+    else if (t.classList.contains("wfcut")) {
+      wfDraftFromInputs(); wf.skipEdit.draft[t.dataset.edge === "s" ? "start" : "end"] = +t.dataset.t; wfRenderScenes();
+    } else if (t.closest(".wfstrip[data-edge] .wffr")) {
+      const f = t.closest(".wffr"), edge = f.parentElement.dataset.edge;
+      wfDraftFromInputs(); wf.skipEdit.draft[edge === "s" ? "start" : "end"] = +f.dataset.t; wfRenderScenes();
+    } else if (t.classList.contains("wfhlook")) {
+      const x = d.hints.find(z => z.key === t.closest(".wfhint").dataset.key);
+      wfEditSkip({start: x.start, end: x.end, spans: [["sex", "high", "both", ""]], on: true});
+    } else if (t.classList.contains("wfhdis")) {
+      const x = d.hints.find(z => z.key === t.closest(".wfhint").dataset.key);
+      await api("/api/wf/hint", {method: "POST", body: {id: d.row.id, key: x.key, dismissed: !x.dismissed}});
+      x.dismissed = !x.dismissed; wfRenderScenes();
+    } else if (t.id === "wfHintAll") { wf.allHints = !wf.allHints; wfRenderScenes(); }
+  } catch (err) { toast(err.message); }
+});
+$("#wfScenesCard").addEventListener("change", async e => {
+  const t = e.target, d = wf.d; if (!d) return;
+  try {
+    if (t.classList.contains("wfskon")) {
+      const sid = t.closest("tr").dataset.sid;
+      await wfSaveSkips(d.skips.map(z => z.id === sid ? {...z, on: t.checked} : z));
+    } else if (t.id === "wfSkStep") { wfDraftFromInputs(); wf.frameStep = +t.value; wfRenderScenes(); }
+    else if (t.id === "wfSkS" || t.id === "wfSkE") { wfDraftFromInputs(); wfRenderScenes(); }
+    else if (["wfSkCat", "wfSkSev", "wfSkCh", "wfSkNote"].includes(t.id)) wfDraftFromInputs();
+  } catch (err) { toast(err.message); }
+});
+$("#wfScenesCard").addEventListener("input", e => { if (e.target.id === "wfSkNote") wfDraftFromInputs(); });
 async function wfSetMutes(items, on) {
   const d = wf.d, id = d.row.id;
   const changes = items.map(m => m.kind === "word" ? {kind: "word", index: m.index, on} : {kind: "other", key: m.key, on});
@@ -343,10 +502,10 @@ $("#wfMovie").addEventListener("click", async e => {
       if (wf.dirty && !confirm("Your subtitle edits aren't saved; the words will be found in the saved subtitles. Go on?")) return;
       await api("/api/wf/process", {method: "POST", body: {ids: [id]}}); poll(); setTimeout(() => wfOpen(id), 300);
     } else if (t.id === "wfPub") {
-      const on = wfMuteItems(d).filter(m => m.on).length;
-      if (!on && !confirm("Every mute is off. Publish anyway? The filter will have no mutes (scene skips stay).")) return;
+      const on = wfMuteItems(d).filter(m => m.on).length + (d.skips || []).filter(x => x.on).length;
+      if (!on && !confirm("Every mute and skip is off. Publish anyway? That removes the filter file.")) return;
       const r = await api("/api/wf/publish", {method: "POST", body: {id}});
-      toast(r.file ? `Published ${r.mutes} mutes` : "Nothing left in the filter, so it was removed"); wfOpen(id);
+      toast(r.file ? `Published ${r.mutes} mutes and ${r.skips} scene skips` : "Nothing left in the filter, so it was removed"); wfOpen(id);
     } else if (t.id === "wfAllOn" || t.id === "wfAllOff") {
       const want = t.id === "wfAllOn", f = wf.muteFilter || "";
       const items = wfMuteItems(d).filter(m => m.on !== want).filter(m => !f || (f === "on" ? m.on : f === "off" ? !m.on

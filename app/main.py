@@ -1347,6 +1347,42 @@ def wf_clip(id: str, start: float, end: float, muted: bool = False):
     return Response(data, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
+class WfSkips(BaseModel):
+    id: str
+    skips: list[dict]
+
+
+@app.post("/api/wf/skips")
+def wf_skips(body: WfSkips):
+    it = wf_movie(body.id)
+    dur = (wf.probe(it) or {}).get("duration")
+    return {"skips": wf_call(wf.set_skips, it, body.skips, dur)}
+
+
+class WfHint(BaseModel):
+    id: str
+    key: str
+    dismissed: bool = True
+
+
+@app.post("/api/wf/hint")
+def wf_hint(body: WfHint):
+    wf_movie(body.id)
+    wf.dismiss_hint(body.id, body.key, body.dismissed)
+    return {"ok": True}
+
+
+@app.get("/api/wf/frame")
+def wf_frame(id: str, t: float, w: int = 240):
+    data = wf_call(wf.frame, wf_movie(id), t, w)
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/wf/shots")
+def wf_shots(id: str, start: float, end: float):
+    return {"cuts": wf_call(wf.shots, wf_movie(id), start, end)}
+
+
 @app.get("/filters/{name}")
 def filter_file(name: str):
     """The .mcf files, for Rivulet's Content Filtering "list source" (http://<curator>/filters/)."""

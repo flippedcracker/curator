@@ -1280,9 +1280,15 @@ class WfId(BaseModel):
     overwrite: bool = False
 
 
-@app.post("/api/wf/unpublish")
-def wf_unpublish(body: WfId):
-    wf_call(wf.unpublish, wf_movie(body.id))
+class WfMutes(BaseModel):
+    id: str
+    changes: list[dict]
+
+
+@app.post("/api/wf/mutes")
+def wf_mutes(body: WfMutes):
+    wf_movie(body.id)
+    wf_call(wf.set_mutes, body.id, body.changes)
     return {"ok": True}
 
 

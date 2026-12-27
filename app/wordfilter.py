@@ -774,6 +774,8 @@ class WordFilter:
             h = hits[idx]
             if mute is not None:
                 h["mute"] = bool(mute)
+            if start is not None and end is not None and not 0 <= start < end:
+                raise ValueError("The end must be after the start")
             if start is not None and end is not None and 0 <= start < end:
                 h["start"], h["end"], h["how"] = round(start, 3), round(end, 3), "by hand"
             h["by_hand"] = True
@@ -782,7 +784,8 @@ class WordFilter:
         return h
 
     # ---------------------------------------------------------- mutes and the .mcf file
-    def mute_ranges(self, item_id):
+    def word_ranges(self, item_id):
+        """Mutes for the words found here that are switched on: [[start, end, [words]]]."""
         out = []
         for h in self.state(item_id).get("hits") or []:
             if not h.get("mute"):
@@ -797,63 +800,105 @@ class WordFilter:
             out.append((round(max(0.0, s), 3), round(e, 3), h["word"].lower()))
         return merge_ranges(out)
 
+    def mute_ranges(self, item_id):
+        """Every mute that is switched on: the words found here and the other mutes in the filter."""
+        other = [(o["start"], o["end"], o["label"]) for o in self.state(item_id).get("other") or [] if o["on"]]
+        return merge_ranges([(s, e, w) for s, e, ws in self.word_ranges(item_id) for w in ws] + other)
+
     def filter_file(self, it) -> Path:
         return self.filters_dir / (Path(it["file"]).stem + ".mcf")
 
-    def existing(self, it):
+    def _parsed(self, it):
         f = self.filter_file(it)
-        if not f.exists():
-            return None
         try:
-            m = parse_mcf(read_text(f))
+            return parse_mcf(read_text(f)), f.stat().st_mtime
         except (OSError, ValueError):
-            return {"file": f.name, "unreadable": True}
-        c = m["cues"]
-        return {"file": f.name, "start": m["start"], "end": m["end"],
-                "skips": sum(not x["mute"] for x in c), "mutes_ours": sum(x["mute"] and x["ours"] for x in c),
-                "mutes_other": sum(x["mute"] and not x["ours"] for x in c), "_parsed": m}
+            return None, None
+
+    def sync_other(self, it):
+        """The filter's mutes that weren't made from this movie's word list (by the family-filter skill, by
+        hand, or by Curator before), each with its own on/off switch. Read from the file whenever something
+        other than this Curator wrote it last; after Curator publishes, its own list is the record, so
+        mutes switched off (and left out of the file) can be switched on again."""
+        st = self.state(it["id"])
+        parsed, mtime = self._parsed(it)
+        if mtime is None or mtime == st.get("published_mtime"):
+            return st.get("other") or []
+        mine = {(round(a, 3), round(b, 3)) for a, b, _ in self.word_ranges(it["id"])}
+        off = {o["key"] for o in st.get("other") or [] if not o["on"]}
+        other = []
+        for c in parsed["cues"]:
+            if not c["mute"] or (round(c["start"], 3), round(c["end"], 3)) in mine:
+                continue
+            key = f"{c['start']:.3f}-{c['end']:.3f}"
+            notes = [x.split("#", 1)[1].strip() for x in c["lines"] if "#" in x]
+            label = (notes[0] if notes else c["lines"][0].split("=")[0]).replace(OURS, "").strip()
+            other.append({"key": key, "start": round(c["start"], 3), "end": round(c["end"], 3),
+                          "label": label or "mute", "on": key not in off, "curator": c["ours"]})
+        with self.lock:
+            st["other"] = other
+        self._save_movies()
+        return other
+
+    def set_mutes(self, item_id, changes):
+        """Switch mutes on or off: [{"kind": "word" | "other", "index": n (words) / "key": k (others), "on": bool}]."""
+        with self.lock:
+            st = self.state(item_id)
+            hits, other = st.get("hits") or [], {o["key"]: o for o in st.get("other") or []}
+            for c in changes:
+                if c.get("kind") == "word" and 0 <= int(c.get("index", -1)) < len(hits):
+                    h = hits[int(c["index"])]
+                    h["mute"], h["by_hand"] = bool(c.get("on")), True
+                elif c.get("kind") == "other" and c.get("key") in other:
+                    other[c["key"]]["on"] = bool(c.get("on"))
+                else:
+                    raise ValueError("No such mute")
+            st["changed_at"] = time.time()
+        self._save_movies()
+
+    def existing(self, it):
+        parsed, _ = self._parsed(it)
+        f = self.filter_file(it)
+        if parsed is None:
+            return {"file": f.name, "unreadable": True} if f.exists() else None
+        c = parsed["cues"]
+        return {"file": f.name, "start": parsed["start"], "end": parsed["end"],
+                "skips": [{"start": x["start"], "end": x["end"],
+                           "label": " · ".join(l.split("#", 1)[-1].strip() for l in x["lines"])} for x in c if not x["mute"]],
+                "mutes": sum(x["mute"] for x in c)}
 
     def publish(self, it, keep_other=True):
+        """Write the filter: its scene skips, the other mutes switched on, and the words switched on."""
         item_id = it["id"]
         p = self.probe(it) or {}
         dur = p.get("duration")
         if not dur:
             raise ValueError("Couldn't read the movie's length")
-        old = self.existing(it)
-        parsed = (old or {}).get("_parsed") or {"start": None, "end": None, "cues": []}
-        cues = [(c["start"], c["end"], c["lines"]) for c in parsed["cues"]
-                if not c["mute"] or (keep_other and not c["ours"])]
-        ranges = self.mute_ranges(item_id)
+        other = self.sync_other(it)
+        parsed, _ = self._parsed(it)
+        parsed = parsed or {"start": None, "end": None, "cues": []}
+        cues = [(c["start"], c["end"], c["lines"]) for c in parsed["cues"] if not c["mute"]]
+        cues += [(o["start"], o["end"], [f"swearing=high=audio # {o['label']}"]) for o in other if o["on"] and keep_other]
+        ranges = self.word_ranges(item_id)
         for s, e, words in ranges:
-            if e > dur:
-                e = dur
+            e = min(e, dur)
             if s < e:
                 cues.append((s, e, [f"swearing=high=audio # {', '.join(words)} {OURS}"]))
+        f = self.filter_file(it)
+        mutes = sum(1 for c in cues if c[2][0].split("=")[2].split()[0] == "audio")
         if not cues:
-            raise ValueError("Nothing to mute: every word is set to keep")
-        start = parsed["start"] if parsed["start"] is not None else 0.0
-        end = parsed["end"] if parsed["end"] and parsed["end"] <= dur + 1 else dur
-        meta = {**self.movie_meta(it), "release": Path(it["file"]).name}
-        f = self.filter_file(it)
-        atomic_write(f, build_mcf(meta, start, end, cues))
-        self.update(item_id, published_at=time.time(), published_mutes=len(ranges), error=None)
-        self.note(f"Word filter: {it['name']}: published {len(ranges)} mutes to filters/{f.name}", item_id)
-        return {"file": f.name, "mutes": len(ranges), "cues": len(cues)}
-
-    def unpublish(self, it):
-        old = self.existing(it)
-        f = self.filter_file(it)
-        if old and old.get("_parsed"):
-            rest = [(c["start"], c["end"], c["lines"]) for c in old["_parsed"]["cues"] if not (c["mute"] and c["ours"])]
-            if rest:
-                p = self.probe(it) or {}
-                meta = {**self.movie_meta(it), "release": Path(it["file"]).name}
-                atomic_write(f, build_mcf(meta, old["_parsed"]["start"] or 0.0,
-                                          old["_parsed"]["end"] or p.get("duration") or 0, rest))
-            else:
-                f.unlink(missing_ok=True)
-        self.update(it["id"], published_at=None, published_mutes=0)
-        self.note(f"Word filter: {it['name']}: removed its mutes from filters/{f.name}", it["id"])
+            f.unlink(missing_ok=True)       # nothing left to skip or mute: no filter
+            mtime = None
+        else:
+            start = parsed["start"] if parsed["start"] is not None else 0.0
+            end = parsed["end"] if parsed["end"] and parsed["end"] <= dur + 1 else dur
+            meta = {**self.movie_meta(it), "release": Path(it["file"]).name}
+            atomic_write(f, build_mcf(meta, start, end, cues))
+            mtime = f.stat().st_mtime
+        self.update(item_id, published_at=time.time(), published_mtime=mtime, published_mutes=mutes, error=None)
+        self.note(f"Word filter: {it['name']}: published {mutes} mutes to filters/{f.name}"
+                  if cues else f"Word filter: {it['name']}: every mute is off, so filters/{f.name} was removed", item_id)
+        return {"file": f.name if cues else None, "mutes": mutes, "cues": len(cues)}
 
     def clip(self, it, start, end, muted):
         """An mp3 of part of the movie's audio, optionally with the mutes applied."""
@@ -910,16 +955,18 @@ class WordFilter:
         st = self.movies.get(it["id"]) or {}
         hits = st.get("hits")
         job = self.job_of(it["id"])
-        w_ver = st.get("processed_version")
         published = st.get("published_at")
+        changed = max(st.get("processed_at") or 0, st.get("changed_at") or 0)
         state = ("working" if job and not job.get("queued") else "queued" if job else "error" if st.get("error")
-                 else "published" if published and published >= max(st.get("processed_at") or 0, st.get("changed_at") or 0)
-                 else "ready" if hits is not None else "new")
+                 else "published" if published and published >= changed
+                 else "ready" if hits is not None or st.get("changed_at") else "new")
+        other = st.get("other") or []
         return {"id": it["id"], "name": it["name"], "category": it["category"], "file": it["file"],
                 "subs": self.subs_summary(it), "state": state, "error": st.get("error"),
                 "hits": None if hits is None else sum(1 for h in hits if h.get("mute")),
                 "estimated": sum(1 for h in hits or [] if h["how"] == "estimated" and h.get("mute")),
-                "has_filter": Path(it["file"]).stem + ".mcf" in filters, "w_ver": w_ver}
+                "other_on": sum(o["on"] for o in other), "other_off": sum(not o["on"] for o in other),
+                "has_filter": Path(it["file"]).stem + ".mcf" in filters}
 
     def rows(self, items):
         try:
@@ -939,9 +986,8 @@ class WordFilter:
                 f = find_words(c[2], groups)
                 if f:
                     flags[i] = [[a, b, g] for a, b, g in f]
+        other = self.sync_other(it)
         old = self.existing(it)
-        if old:
-            old.pop("_parsed", None)
         p = self.probe(it) or {}
         audio = self._audio_stream(p)
         return {"row": self.rows([it])[0], "sources": self.sources(it, fresh), "working": w, "flags": flags,
@@ -950,4 +996,5 @@ class WordFilter:
                 "stale": bool(w and st.get("hits") is not None and st.get("processed_version") != w.get("version")),
                 "published_at": st.get("published_at"), "existing": old, "job": self.job_of(it["id"]),
                 "duration": p.get("duration"), "centre": bool(audio and audio["channels"] >= 6),
-                "mutes": [[s, e, ws] for s, e, ws in self.mute_ranges(it["id"])]}
+                "other": other, "mutes": [[s, e, ws] for s, e, ws in self.mute_ranges(it["id"])],
+                "unpublished": bool(st.get("changed_at") and (st.get("published_at") or 0) < st["changed_at"])}

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,26 +143,63 @@ def test_process_publish():
     f.write_text("WEBVTT MovieContentFilter 1.1.0\n\nNOTE\nSTART 00:00:00.500\nEND 00:00:13.000\n\n"
                  "00:00:11.000 --> 00:00:12.000\nsex=high=both # a scene\n\n"
                  "00:00:05.100 --> 00:00:05.400\nswearing=high=audio # f-word\n")
+    cues = lambda: wfm.parse_mcf(f.read_text())["cues"]
+    d = wf.detail(ITEM)
+    assert [(o["key"], o["on"], o["label"]) for o in d["other"]] == [("5.100-5.400", True, "f-word")], d["other"]
+    assert d["existing"]["skips"][0]["label"] == "a scene"
     r = wf.publish(ITEM)
     m = wfm.parse_mcf(f.read_text())
     assert m["start"] == 0.5 and m["end"] == 13.0                      # kept from the file
     assert sum(not c["mute"] for c in m["cues"]) == 1
     assert sum(c["mute"] and not c["ours"] for c in m["cues"]) == 1
     ours = [c for c in m["cues"] if c["ours"]]
-    assert len(ours) == r["mutes"] >= 1          # the first word is kept by hand
+    assert len(ours) >= 1 and r["mutes"] == len(ours) + 1
     assert all(0 <= c["start"] < c["end"] for c in m["cues"])
     assert "IMDB http://www.imdb.com/title/tt0000001/" in f.read_text()
+    assert wf.rows([ITEM])[0]["state"] == "published"
     # Publishing again replaces this tool's mutes instead of adding to them.
     wf.publish(ITEM)
-    assert len([c for c in wfm.parse_mcf(f.read_text())["cues"] if c["ours"]]) == len(ours)
-    # Leaving out mutes made elsewhere; then removing ours leaves the skip.
-    wf.publish(ITEM, keep_other=False)
-    assert not [c for c in wfm.parse_mcf(f.read_text())["cues"] if c["mute"] and not c["ours"]]
-    wf.unpublish(ITEM)
-    rest = wfm.parse_mcf(f.read_text())["cues"]
-    assert len(rest) == 1 and not rest[0]["mute"]
-    row = wf.rows([ITEM])[0]
-    assert row["has_filter"] and row["state"] == "ready"
+    assert len([c for c in cues() if c["ours"]]) == len(ours)
+
+    # Each mute has its own switch. One from the file, switched off, leaves the file but stays listed.
+    wf.set_mutes(ITEM["id"], [{"kind": "other", "key": "5.100-5.400", "on": False}])
+    assert wf.rows([ITEM])[0]["state"] == "ready"
+    wf.publish(ITEM)
+    assert not [c for c in cues() if c["mute"] and not c["ours"]]
+    assert [o["on"] for o in wf.detail(ITEM)["other"]] == [False]
+    wf.set_mutes(ITEM["id"], [{"kind": "other", "key": "5.100-5.400", "on": True}])
+    wf.publish(ITEM)
+    assert [c["start"] for c in cues() if c["mute"] and not c["ours"]] == [5.1]
+    # A word switched off leaves the file too; so does everything, but scene skips stay.
+    words = [{"kind": "word", "index": n, "on": False} for n in range(len(wf.state(ITEM["id"])["hits"]))]
+    wf.set_mutes(ITEM["id"], words + [{"kind": "other", "key": "5.100-5.400", "on": False}])
+    wf.publish(ITEM)
+    assert [c["mute"] for c in cues()] == [False]
+    wf.set_mutes(ITEM["id"], [{**w, "on": True} for w in words] + [{"kind": "other", "key": "5.100-5.400", "on": True}])
+    wf.publish(ITEM)
+    try:
+        wf.set_mutes(ITEM["id"], [{"kind": "other", "key": "nope", "on": False}])
+        raise AssertionError("an unknown mute was accepted")
+    except ValueError:
+        pass
+
+    # The file rewritten by something else (the skill): its mutes are read in again, keeping switches by time.
+    wf.set_mutes(ITEM["id"], [{"kind": "other", "key": "5.100-5.400", "on": False}])
+    time.sleep(0.05)
+    text = f.read_text() + "\n00:00:12.500 --> 00:00:12.900\nswearing=high=audio # another\n"
+    f.write_text(text)
+    other = {o["key"]: o["on"] for o in wf.detail(ITEM)["other"]}
+    assert other == {"5.100-5.400": False, "12.500-12.900": True}, other
+
+    # A Curator with no record of this movie (new data folder) sees every mute in the file, its own earlier
+    # ones included, and publishing keeps them all.
+    fresh = wfm.WordFilter(MOVIES, tmp / "data2", tmp / "cache", settings.get, lambda m, i=None: None,
+                           lambda: [ITEM], lambda it: {"title": "Test", "year": 2020})
+    seen = fresh.detail(ITEM)["other"]
+    assert len(seen) == sum(c["mute"] for c in cues()) and any(o["curator"] for o in seen), seen
+    before = sum(c["mute"] for c in cues())
+    fresh.publish(ITEM)
+    assert sum(c["mute"] for c in cues()) == before
 
     # Nothing heard: every word is placed by estimate, except the one given times by hand.
     os.environ["FAKE_WORDS"] = "[]"

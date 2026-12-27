@@ -122,11 +122,17 @@ Settings → Playback → Content Filtering → list source to
   spoken without a subtitle line are not found. The model (base.en by
   default, or small.en) is downloaded to `/cache/whisper` on first use; on an
   older server, base takes about 7 s a line.
-- **Checking.** Every word found can be played as it is and with the mutes,
-  set to keep, or given new times by hand. Those choices survive processing
-  again.
-- **Publishing** writes the `.mcf`. Cues Curator didn't make are kept: scene
-  skips always, mutes made elsewhere unless you untick them.
+- **Every mute has its own switch.** The movie's Mutes list holds the words
+  found here and every other mute already in its filter file (made by the
+  family-filter skill, by hand, or by an earlier Curator), each with an on/off
+  checkbox and buttons to play it as it is and with the mutes. Words found
+  here can also be given new times by hand. The list can show only mutes that
+  are on, off, found here, from the file or estimated, and everything shown
+  can be switched on or off at once. Choices survive processing again, and
+  mutes switched off stay listed, so they can be switched back on.
+- **Publishing** writes the `.mcf` with the mutes that are on. Scene skips are
+  kept as they are. When something else (the skill) rewrites the file, its
+  mutes are read in again, keeping the switches of those at the same times.
 
 Why DTW timestamps: whisper's plain token times run about 0.3 s late. In a test
 on 28 f-word lines of a real movie, muting at those times and asking whisper

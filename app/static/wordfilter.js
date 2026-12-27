@@ -92,7 +92,8 @@ function wfRender() {
       <td><div class="name">${esc(r.name)}</div><div class="sub">${esc(r.file.split("/").pop())}</div></td>
       <td class="hide-sm sub">${esc(r.category)}</td>
       <td><span class="b ${sc}">${sl}</span></td>
-      <td>${r.hits == null ? `<span class="sub">–</span>` : `${r.hits}${r.estimated ? ` <span class="sub">(${r.estimated} estimated)</span>` : ""}`}</td>
+      <td>${r.hits == null && !r.other_on && !r.other_off ? `<span class="sub">–</span>`
+        : `${(r.hits || 0) + r.other_on} on${r.estimated ? ` <span class="sub">(${r.estimated} estimated)</span>` : ""}`}</td>
       <td><span class="b ${tc}" title="${esc(r.error || "")}">${tl}</span>${r.has_filter && r.state !== "published" ? `<span class="b info">Has a filter</span>` : ""}</td></tr>`;
   }).join("") || `<tr><td colspan="6" class="sub">No movies match.</td></tr>`;
   $("#wfMore").hidden = rows.length <= wf.limit;
@@ -171,7 +172,7 @@ async function wfOpen(id, fresh = false) {
   if (changing && wf.dirty && !confirm("Leave without saving your subtitle edits?")) return;
   wf.openId = id;
   $("#wfList").hidden = true; $("#wfMovie").hidden = false;
-  if (changing) { wf.dirty = false; wf.cues = null; window.scrollTo(0, 0); }
+  if (changing) { wf.dirty = false; wf.cues = null; wf.muteFilter = ""; window.scrollTo(0, 0); }
   let d;
   try { d = await api("/api/wf/movie?id=" + encodeURIComponent(id) + (fresh ? "&fresh=1" : "")); }
   catch (e) { toast(e.message); return wfBack(); }
@@ -229,39 +230,81 @@ function wfRenderTop() {
         Words spoken without a subtitle line aren't found.${d.model ? ` Last run: ${esc(d.model)} model.` : ""}</p>`;
   $("#wfWordsCard").innerHTML = g;
 
-  // Found words
-  let h = "";
-  if (d.hits) {
-    const muted = d.hits.filter(x => x.mute).length, est = d.hits.filter(x => x.mute && x.how === "estimated").length;
-    h += `<h3>Found · ${d.hits.length} words · ${muted} to mute · ${d.mutes.length} mutes</h3>`;
+  wfRenderMutes();
+}
+
+// Every mute in the filter, each with its own switch: the words found here, and the filter's other mutes
+// (made by the family-filter skill, by hand, or by Curator before).
+function wfMuteItems(d) {
+  const out = (d.hits || []).map((x, i) => ({kind: "word", index: i, start: x.start, end: x.end, on: !!x.mute, x}));
+  (d.other || []).forEach(o => out.push({kind: "other", key: o.key, start: o.start, end: o.end, on: !!o.on, o}));
+  return out.sort((a, b) => a.start - b.start);
+}
+function wfRenderMutes() {
+  const d = wf.d, r = d.row, all = wfMuteItems(d), f = wf.muteFilter || "";
+  const shown = all.filter(m => !f || (f === "on" ? m.on : f === "off" ? !m.on : f === "word" ? m.kind === "word"
+    : f === "other" ? m.kind === "other" : f === "estimated" ? m.x?.how === "estimated" : true));
+  const on = all.filter(m => m.on).length, est = all.filter(m => m.on && m.x?.how === "estimated").length;
+  let h = `<h3>Mutes · ${on} on · ${all.length - on} off</h3>`;
+  if (!all.length) h += `<p class="sub" style="margin:0">${d.hits ? "None of the listed words are in the subtitles." : "No mutes yet. “Find the words” finds them in the subtitles."}</p>`;
+  else {
     if (est) h += `<p class="state-review" style="margin-top:0">${est} word(s) weren't heard clearly, so a wider stretch around where they should be is muted. Listen to check them.</p>`;
-    if (!d.hits.length) h += `<p class="sub">None of the listed words are in the subtitles.</p>`;
-    else h += `<table class="wfhits"><thead><tr><th>Time</th><th>Line</th><th>How</th><th>Listen</th><th>Mute</th></tr></thead><tbody>` +
-      d.hits.map((x, i) => {
-        const how = {heard: ["ok", "Heard"], estimated: ["part", "Estimated"], extra: ["info", "Heard, not in subtitles"], "by hand": ["info", "Set by hand"]}[x.how] || ["info", x.how];
-        const at = x.how === "extra" ? -1 : x.text.toLowerCase().indexOf(x.word.toLowerCase());
-        const line = at >= 0 ? wfMark(x.text, [[at, at + x.word.length]]) : `<mark>${esc(x.heard || x.word)}</mark> <span class="sub">· ${esc(x.text)}</span>`;
-        return `<tr data-i="${i}" class="${x.mute ? "" : "kept"}"><td class="mono"><button class="link wfedit" title="Change the time">${wfT(x.start)}</button></td>
-          <td>${line}</td><td><span class="b ${how[0]}">${how[1]}</span></td>
-          <td class="nowrap"><button class="wfplay" data-m="0" title="Play the original">▶</button> <button class="wfplay" data-m="1" title="Play it with the mutes">▶ muted</button></td>
-          <td><input type="checkbox" class="chk wfmute" ${x.mute ? "checked" : ""}></td></tr>`;
+    h += `<div class="row-flex" style="margin-bottom:8px">
+      <select id="wfMuteF">${[["", "Every mute"], ["on", "On"], ["off", "Off"], ["word", "Found here"], ["other", "From the filter file"], ["estimated", "Estimated"]]
+        .map(([v, l]) => `<option value="${v}" ${v === f ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <span class="sub">${shown.length} shown</span><span class="spacer"></span>
+      <button id="wfAllOn" ${shown.some(m => !m.on) ? "" : "disabled"}>Turn on all shown</button>
+      <button id="wfAllOff" ${shown.some(m => m.on) ? "" : "disabled"}>Turn off all shown</button></div>
+      <table class="wfhits"><thead><tr><th>On</th><th>Time</th><th>What</th><th>From</th><th>Listen</th></tr></thead><tbody>` +
+      shown.map(m => {
+        let what, from;
+        if (m.kind === "word") {
+          const x = m.x;
+          from = {heard: ["ok", "Heard"], estimated: ["part", "Estimated"], extra: ["info", "Heard, not in subtitles"], "by hand": ["info", "Set by hand"]}[x.how] || ["info", x.how];
+          const at = x.how === "extra" ? -1 : x.text.toLowerCase().indexOf(x.word.toLowerCase());
+          what = at >= 0 ? wfMark(x.text, [[at, at + x.word.length]]) : `<mark>${esc(x.heard || x.word)}</mark> <span class="sub">· ${esc(x.text)}</span>`;
+        } else {
+          from = ["info", m.o.curator ? "Filter file (Curator, earlier)" : "Filter file"];
+          what = `${esc(m.o.label)} <span class="sub">· ${(m.end - m.start).toFixed(1)} s</span>`;
+        }
+        const time = m.kind === "word" ? `<button class="link wfedit" title="Change the time">${wfT(m.start)}</button>` : wfT(m.start);
+        return `<tr class="${m.on ? "" : "kept"}" data-kind="${m.kind}" data-i="${m.index ?? ""}" data-key="${esc(m.key || "")}">
+          <td><input type="checkbox" class="chk wfmute" ${m.on ? "checked" : ""}></td><td class="mono">${time}</td><td>${what}</td>
+          <td><span class="b ${from[0]}">${from[1]}</span></td>
+          <td class="nowrap"><button class="wfplay" data-m="0" title="Play the original">▶</button> <button class="wfplay" data-m="1" title="Play it with the mutes that are on">▶ muted</button></td></tr>`;
       }).join("") + `</tbody></table>`;
   }
-  $("#wfHitsCard").innerHTML = h; $("#wfHitsCard").hidden = !h;
+  $("#wfHitsCard").innerHTML = h; $("#wfHitsCard").hidden = false;
 
-  // Publish
+  // Publishing
   const ex = d.existing;
   let p = `<h3>Filter file</h3>`;
   if (ex?.unreadable) p += `<p class="state-error">filters/${esc(ex.file)} exists but can't be read.</p>`;
-  else if (ex) p += `<p style="margin:0 0 8px"><a href="/filters/${encodeURIComponent(ex.file)}" target="_blank" rel="noopener">filters/${esc(ex.file)}</a>:
-      ${ex.skips} scene skip(s), ${ex.mutes_ours} mute(s) from here, ${ex.mutes_other} mute(s) made elsewhere.
-      ${ex.skips ? `<span class="sub">Scene skips are always kept.</span>` : ""}</p>`;
+  else if (ex) p += `<p style="margin:0 0 8px"><a href="/filters/${encodeURIComponent(ex.file)}" target="_blank" rel="noopener">filters/${esc(ex.file)}</a>
+      has ${ex.mutes} mute(s) and ${ex.skips.length} scene skip(s).</p>`;
   else p += `<p class="sub" style="margin:0 0 8px">No filter for this movie yet.</p>`;
-  if (ex?.mutes_other) p += `<label class="row-flex" style="margin-bottom:8px"><input type="checkbox" class="chk" id="wfKeep" checked> Keep the ${ex.mutes_other} mute(s) made elsewhere (for example by a full listening pass)</label>`;
-  p += `<div class="row-flex"><button class="primary" id="wfPub" ${d.hits && d.mutes.length ? "" : "disabled"}>${ex?.mutes_ours ? "Publish again" : "Publish filter"}</button>
-        ${ex?.mutes_ours ? `<button id="wfUnpub">Remove these mutes from the filter</button>` : ""}</div>`;
-  if (d.published_at) p += `<p class="sub" style="margin-bottom:0">Published ${new Date(d.published_at * 1000).toLocaleString()}${r.state === "ready" ? ` · <span class="state-review">changed since</span>` : ""}.</p>`;
+  if (ex?.skips?.length) p += `<p class="sub" style="margin:0 0 8px">Scene skips are kept as they are: ${ex.skips.map(k => `${wfT(k.start)}–${wfT(k.end)} ${esc(k.label)}`).join("; ")}.</p>`;
+  const pending = d.unpublished || r.state === "ready";
+  p += `<div class="row-flex"><button class="primary" id="wfPub" ${all.length || ex ? "" : "disabled"}>Publish filter</button>
+        <span class="${pending ? "state-review" : "sub"}">${pending ? "Changes here aren't in the filter file until you publish."
+          : d.published_at ? `Published ${new Date(d.published_at * 1000).toLocaleString()}.` : ""}</span></div>`;
   $("#wfPubCard").innerHTML = p;
+}
+async function wfSetMutes(items, on) {
+  const d = wf.d, id = d.row.id;
+  const changes = items.map(m => m.kind === "word" ? {kind: "word", index: m.index, on} : {kind: "other", key: m.key, on});
+  for (const m of items) {                           // show it straight away, then save
+    if (m.kind === "word") d.hits[m.index].mute = on; else d.other.find(o => o.key === m.key).on = on;
+  }
+  d.unpublished = true; wfRenderMutes();
+  try { await api("/api/wf/mutes", {method: "POST", body: {id, changes}}); }
+  catch (err) { toast(err.message); }
+  wfOpen(id);
+}
+function wfRowItem(tr) {
+  const all = wfMuteItems(wf.d);
+  return tr.dataset.kind === "word" ? all.find(m => m.kind === "word" && m.index === +tr.dataset.i)
+    : all.find(m => m.kind === "other" && m.key === tr.dataset.key);
 }
 function wfProgText(job) {
   return job.queued ? "Queued…" : `${esc(job.step || "Working")}${job.total ? ` · line ${job.done} of ${job.total}` : ""}…`;
@@ -283,14 +326,19 @@ $("#wfMovie").addEventListener("click", async e => {
       if (wf.dirty && !confirm("Your subtitle edits aren't saved; the words will be found in the saved subtitles. Go on?")) return;
       await api("/api/wf/process", {method: "POST", body: {ids: [id]}}); poll(); setTimeout(() => wfOpen(id), 300);
     } else if (t.id === "wfPub") {
-      const r = await api("/api/wf/publish", {method: "POST", body: {id, keep_other: $("#wfKeep") ? $("#wfKeep").checked : true}});
-      toast(`Published ${r.mutes} mutes`); wfOpen(id);
-    } else if (t.id === "wfUnpub") {
-      if (!confirm("Remove this tool's mutes from the filter file? Scene skips and mutes made elsewhere stay.")) return;
-      await api("/api/wf/unpublish", {method: "POST", body: {id}}); toast("Removed"); wfOpen(id);
+      const on = wfMuteItems(d).filter(m => m.on).length;
+      if (!on && !confirm("Every mute is off. Publish anyway? The filter will have no mutes (scene skips stay).")) return;
+      const r = await api("/api/wf/publish", {method: "POST", body: {id}});
+      toast(r.file ? `Published ${r.mutes} mutes` : "Nothing left in the filter, so it was removed"); wfOpen(id);
+    } else if (t.id === "wfAllOn" || t.id === "wfAllOff") {
+      const want = t.id === "wfAllOn", f = wf.muteFilter || "";
+      const items = wfMuteItems(d).filter(m => m.on !== want).filter(m => !f || (f === "on" ? m.on : f === "off" ? !m.on
+        : f === "word" ? m.kind === "word" : f === "other" ? m.kind === "other" : f === "estimated" ? m.x?.how === "estimated" : true));
+      if (items.length > 20 && !confirm(`Turn ${want ? "on" : "off"} ${items.length} mutes?`)) return;
+      await wfSetMutes(items, want);
     } else if (t.classList.contains("wfplay")) {
-      const x = d.hits[+t.closest("tr").dataset.i];
-      wfPlay(x.start - 1.5, x.end + 1.5, t.dataset.m === "1");
+      const m = wfRowItem(t.closest("tr"));
+      wfPlay(m.start - 1.5, m.end + 1.5, t.dataset.m === "1");
     } else if (t.classList.contains("wfedit")) {
       const i = +t.closest("tr").dataset.i, x = d.hits[i];
       const v = prompt("Mute from – to (for example 1:02:03.400 – 1:02:03.900):", `${wfT(x.start)} – ${wfT(x.end)}`);
@@ -306,7 +354,9 @@ $("#wfMovie").addEventListener("change", async e => {
   const id = d.row.id, t = e.target;
   try {
     if (t.classList.contains("wfmute")) {
-      await api("/api/wf/hit", {method: "POST", body: {id, index: +t.closest("tr").dataset.i, mute: t.checked}}); wfOpen(id);
+      await wfSetMutes([wfRowItem(t.closest("tr"))], t.checked);
+    } else if (t.id === "wfMuteF") {
+      wf.muteFilter = t.value; wfRenderMutes();
     } else if (t.name === "wfgm" || t.classList.contains("wfgc")) {
       const own = document.querySelector('input[name="wfgm"]:checked').value === "own";
       const groups = own ? [...document.querySelectorAll(".wfgc:checked")].map(x => x.value) : null;

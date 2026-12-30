@@ -40,6 +40,11 @@ def probe(f: Path):
 class Durations:
     """path -> duration, cached by (size, mtime)."""
 
+    keep_failures = True           # an unreadable file stays unreadable until it changes
+
+    def measure(self, f: Path):
+        return probe(f)
+
     def __init__(self, cache_file: Path):
         self.file = cache_file
         self.lock = threading.Lock()
@@ -60,7 +65,11 @@ class Durations:
             hit = self.data.get(key)
         if hit and hit[:2] == stamp:
             return hit[2], True
-        d = probe(f)
+        d = self.measure(f)
+        if d is None and not self.keep_failures:
+            with self.lock:        # the old result was for a different version of the file
+                self.dirty += self.data.pop(key, None) is not None
+            return None, True
         with self.lock:
             self.data[key] = stamp + [d]
             self.dirty += 1

@@ -604,6 +604,71 @@ def test_lengths():
         runtime.probe = saved
 
 
+def test_empty_files():
+    """Movie files that are partly zeros are flagged, sound ones aren't, and only changed files are read again."""
+    import random
+    from app import holes
+    if not main.index["items"]:
+        test_end_to_end()
+    size, old = 20 * 1024 * 1024, 1_600_000_000
+    noise = random.Random(1).randbytes(size)
+    d = Path(tempfile.mkdtemp())
+
+    def make(name, data):
+        (d / name).write_bytes(data)
+        os.utime(d / name, (old, old))
+        return d / name
+    good = make("good.mkv", noise)
+    bad = make("bad.mkv", noise[:size // 10] + bytes(size - size // 10))
+    padded = make("padded.mkv", noise[:size // 2] + bytes(200_000) + noise[size // 2 + 200_000:])
+    assert holes.percent(holes.measure(good)) == 0
+    assert 87 <= holes.percent(holes.measure(bad)) <= 92
+    assert holes.percent(holes.measure(padded)) == 0                   # a short run of padding is fine
+    assert holes.measure(d / "gone.mkv") is None and holes.percent(None) is None
+
+    shares = holes.EmptyShares(d / "empty.json")
+    shares.check(bad)
+    shares.save()
+    shares = holes.EmptyShares(d / "empty.json")
+    saved, reads = holes.measure, []
+    holes.measure = lambda f: reads.append(f.name) or saved(f)
+    try:
+        shares.check(bad)
+        assert not reads and shares.known(bad) > 0.8                   # remembered across restarts
+        bad.write_bytes(noise)                                         # replaced, but may still be copying
+        shares.check(bad)
+        assert not reads
+        os.utime(bad, (old + 5, old + 5))
+        shares.check(bad)
+        assert reads == ["bad.mkv"] and shares.known(bad) == 0
+        holes.measure = lambda f: None                                 # a read error isn't remembered
+        os.utime(bad, (old + 9, old + 9))
+        shares.check(bad)
+        assert shares.known(bad) is None
+    finally:
+        holes.measure = saved
+
+    # Through the library: the flag reaches the list, and Stop ends the check.
+    it = next(i for i in main.index["items"].values() if i["kind"] == "movie")
+    f = main.MOVIES_DIR / it["file"]
+    before = f.read_bytes()
+    try:
+        f.write_bytes(noise[:size // 2] + bytes(size // 2))
+        os.utime(f, (old, old))
+        assert main.view(it)["empty"] is None
+        assert main.check_all_empty() is True
+        assert 45 <= main.view(it)["empty"] <= 55
+        assert any("of the file is empty" in a["msg"] for a in main.activity)
+        check = main.empties.check
+        main.empties.check = lambda p: main.stop_all()
+        try:
+            assert main.check_all_empty() is False and not main.empty_state["running"]
+        finally:
+            main.empties.check = check
+    finally:
+        f.write_bytes(before)
+
+
 def test_own_images():
     """Images uploaded or linked by hand: JPEG/PNG kept as they are, other formats converted, junk refused."""
     import io
@@ -647,6 +712,7 @@ if __name__ == "__main__":
     test_credits_detection()
     test_stop()
     test_lengths()
+    test_empty_files()
     test_auto_fill()
     test_episode_titles()
     test_music()

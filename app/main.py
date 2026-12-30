@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-from . import auth, library, music, runtime, wordfilter, writer
+from . import auth, holes, library, music, runtime, wordfilter, writer
 from .music import MusicError
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
@@ -80,6 +80,8 @@ durations = runtime.Durations(CACHE_DIR / "durations.json")
 LENGTHS_FILE = CACHE_DIR / "lengths.json"
 lengths = {}                                                  # item id -> {"checked_at", "issues": [...]}
 length_state = {"running": False, "done": 0, "total": 0, "stop": False}
+empties = holes.EmptyShares(CACHE_DIR / "empty.json")         # movie file -> how much of it is only zeros
+empty_state = {"running": False, "done": 0, "total": 0, "stop": False}
 
 
 # ------------------------------------------------------------------ persistence
@@ -134,7 +136,7 @@ def run_scan():
         sync_all_markers()
         if setting("auto_write"):
             auto_fill()
-        threading.Thread(target=check_all_lengths, daemon=True, name="lengths").start()
+        threading.Thread(target=check_files, daemon=True, name="file-checks").start()
         n = {k: sum(i["kind"] == k for i in items.values()) for k in ("movie", "show", "artist")}
         note(f"Library scan: {n['movie']} movies, {n['show']} shows, {n['artist']} artists ({time.time() - t0:.0f}s)")
     except Exception:
@@ -142,6 +144,47 @@ def run_scan():
         note("Library scan failed; see the container log")
     finally:
         index["scanning"] = False
+
+
+# ------------------------------------------------------------------ empty-file check
+def check_files():
+    """After a scan. One check after the other, so they don't compete for the disks."""
+    if check_all_empty():
+        check_all_lengths()
+
+
+def empty_percent(it):
+    """How much of a movie's file is empty, in percent (0 = sound, None = not checked)."""
+    return holes.percent(empties.known(MOVIES_DIR / it["file"])) if it["kind"] == "movie" else None
+
+
+def check_all_empty() -> bool:
+    """Look for movies whose file is partly or mostly zeros. False when stopped or already running."""
+    with lock:
+        if empty_state["running"]:
+            return False
+        items = [it for it in index["items"].values() if it["kind"] == "movie"]
+        empty_state.update(running=True, done=0, total=len(items), stop=False)
+    try:
+        for n, it in enumerate(items):
+            if empty_state["stop"]:
+                note(f"Empty-file check stopped after {n} of {len(items)} movies")
+                return False
+            before = empty_percent(it)
+            empties.check(MOVIES_DIR / it["file"])
+            now = empty_percent(it)
+            if now and now != before:
+                note(f"{it['name']}: about {now}% of the file is empty; it needs downloading again", it["id"])
+            empty_state["done"] = n + 1
+        flagged = sum(bool(empty_percent(it)) for it in items)
+        if flagged:
+            note(f"Empty-file check: {flagged} movie(s) have a file with parts missing")
+    except Exception:
+        log.exception("Empty-file check failed")
+    finally:
+        empties.save()
+        empty_state["running"] = False
+    return True
 
 
 # ------------------------------------------------------------------ length check
@@ -253,6 +296,7 @@ def view(it, full=False):
     v = {k: it[k] for k in ("id", "kind", "category", "name", "file", "guess_title", "guess_year", "ids", "has")}
     v["broken_count"] = len(it.get("broken", []))
     v["length_issues"] = len((lengths.get(it["id"]) or {}).get("issues") or [])
+    v["empty"] = empty_percent(it)
     v["missing"] = missing(it)
     v["match"] = {k: m.get(k) for k in ("tmdb_id", "mbid", "title", "year", "state", "error", "written_at")} if m else None
     if v["match"]:
@@ -699,6 +743,8 @@ def item(id: str, fresh: bool = False):
     if fresh and id not in job_state["queued"] and not (job_state["current"] and job_state["current"][1] == id):
         rescan_item(id)
         it = get_item(id)
+        if it["kind"] == "movie":
+            empties.check(MOVIES_DIR / it["file"])   # instant unless the file is new or was replaced
     return view(it, full=True)
 
 
@@ -793,7 +839,7 @@ def jobs_status():
         return {"queued": len(job_state["queued"]), "current": cur[1] if cur else None,
                 "current_action": cur[0] if cur else None, "done": job_state["done"],
                 "intro_pending": len(intros.pending) if intros else 0,
-                "lengths": dict(length_state), "wf": wf.status() if wf else None,
+                "lengths": dict(length_state), "empty": dict(empty_state), "wf": wf.status() if wf else None,
                 "scanning": index["scanning"], "activity": list(activity)[:60]}
 
 
@@ -811,7 +857,11 @@ def stop_all():
         job_state["queued"].clear()
         if length_state["running"]:
             length_state["stop"] = True
+        if empty_state["running"]:
+            empty_state["stop"] = True
     parts = []
+    if empty_state["running"]:
+        parts.append("empty-file check stopping")
     if dropped:
         parts.append(f"{dropped} queued title(s) dropped")
     if intros:

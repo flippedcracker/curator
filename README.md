@@ -38,6 +38,13 @@ and serves those markers to other apps.
   .nfo keeps the file's own numbers); if it matches none, nothing is written
   for that episode and the activity log says why. Files without a title in
   their name are matched by number.
+- **Find empty movie files.** A download or copy that failed partway can leave a
+  file of the right size that is mostly zeros. After each library scan, Curator
+  reads 24 small samples spread over every movie file; files with empty parts
+  show "N% empty" and appear under the "Damaged movie file" filter. They can't
+  be repaired, only downloaded again. Results are cached by size and date, so
+  after the first run only new files are read. Gaps smaller than a few percent
+  of the file can be missed, and TV episodes aren't checked.
 - **Check lengths.** After each library scan, every file of a matched title is
   compared with TMDB's runtime (episodes through the same title-checked
   matching as the .nfo files). Files under 70% of it, over 160% (150% for

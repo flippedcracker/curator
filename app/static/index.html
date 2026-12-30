@@ -266,6 +266,7 @@
         <option value="eps" data-video>Episodes without .nfo</option>
         <option value="covers" data-music>Albums without a cover</option>
         <option value="broken">Broken files</option>
+        <option value="empty" data-movie>Damaged movie file</option>
         <option value="length" data-video>Wrong length</option>
         <option value="complete">Complete</option>
         <option value="error">Errors</option>
@@ -530,6 +531,7 @@ function matches(i) {
     case "covers": return m.includes("album covers");
     case "eps": return m.includes("episode nfos");
     case "broken": return i.broken_count > 0;
+    case "empty": return i.empty > 0;
     case "length": return i.length_issues > 0;
     case "complete": return m.length === 0;
     case "error": return !!i.match?.error;
@@ -553,6 +555,7 @@ function filesCell(i) {
        + badge(h.episode_nfos >= ne, `Episodes ${h.episode_nfos}/${ne}`, h.episode_nfos > 0);
   }
   if (i.broken_count) s += ` <span class="b no" title="Files that exist but aren't valid images or are empty">${i.broken_count} broken</span>`;
+  if (i.empty) s += ` <span class="b no" title="Parts of the movie file were never written. It needs downloading again.">${i.empty}% empty</span>`;
   if (i.length_issues) s += ` <span class="b part" title="Files much shorter or longer than TMDB's runtime, or unreadable">${i.length_issues} wrong length</span>`;
   return s;
 }
@@ -589,9 +592,10 @@ function cardHtml(i) {
   const yr = i.match?.year || i.guess_year;
   const miss = i.missing.length ? `<div class="miss" title="Missing: ${esc(i.missing.join(", "))}">Missing ${esc(i.missing.join(", "))}</div>`
                                 : `<div class="miss ok">Complete</div>`;
+  const bad = i.empty ? `<div class="state-error" title="Parts of the movie file were never written. It needs downloading again.">File ${i.empty}% empty</div>` : "";
   return `<div class="card${sq ? " sq" : ""}${selected.has(i.id) ? " sel" : ""}" data-id="${esc(i.id)}">
     <input type="checkbox" class="chk" ${selected.has(i.id) ? "checked" : ""}>${v}
-    <div class="name" title="${esc(i.name)}">${esc(i.name)}</div><div class="sub">${yr ? esc(yr) : "&nbsp;"}</div>${miss}</div>`;
+    <div class="name" title="${esc(i.name)}">${esc(i.name)}</div><div class="sub">${yr ? esc(yr) : "&nbsp;"}</div>${bad}${miss}</div>`;
 }
 function render() {
   const list = filtered();
@@ -760,6 +764,10 @@ async function openItem(id, fresh = false) {
   if (i.broken?.length) {
     h += `<p class="state-error" style="margin-bottom:4px">${i.broken.length} file(s) here aren't valid: empty, or not image data. “Write missing files” replaces them.</p>
           <div class="log">${i.broken.map(b => esc(b.split("/").slice(-2).join("/"))).join("\n")}</div>`;
+  }
+  if (i.kind === "movie") {
+    h += i.empty ? `<p class="state-error">About ${i.empty}% of this movie file is empty: the data was never written, so playback stops and skipping hangs. It can't be repaired. Delete it and download it again.</p>`
+      : `<p class="sub">Empty-file check: ${i.empty === 0 ? "no empty parts found" : "not done yet (it runs after each library scan)"}.</p>`;
   }
   if (i.lengths) {
     const L = i.lengths, what = {short: "too short", long: "too long", unreadable: "can't be read"};
@@ -992,6 +1000,7 @@ function setTab(t) {
   if (isLib) {
     document.querySelectorAll("#filter option[data-video]").forEach(o => o.hidden = t === "artist");
     document.querySelectorAll("#filter option[data-music]").forEach(o => o.hidden = t !== "artist");
+    document.querySelectorAll("#filter option[data-movie]").forEach(o => o.hidden = t !== "movie");
     const sel = $("#filter").selectedOptions[0];
     if (sel?.hidden) { $("#filter").value = ""; render(); }
     $("#keyBanner").hidden = lib.has_key || t === "artist";
@@ -1011,12 +1020,13 @@ async function poll() {
   clearTimeout(pollTimer);
   let s;
   try { s = await api("/api/jobs"); } catch { pollTimer = setTimeout(poll, 10000); return; }
-  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.lengths?.running || s.wf?.current || s.wf?.queued;
+  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.empty?.running || s.lengths?.running || s.wf?.current || s.wf?.queued;
   const st = $("#status");
   st.classList.toggle("busy", !!busy);
   // Scanning can't be stopped (it's quick); everything else can.
-  $("#stopBtn").hidden = !(s.queued || s.current || s.intro_pending || s.lengths?.running || s.wf?.current || s.wf?.queued || s.wf?.probe?.running);
+  $("#stopBtn").hidden = !(s.queued || s.current || s.intro_pending || s.empty?.running || s.lengths?.running || s.wf?.current || s.wf?.queued || s.wf?.probe?.running);
   st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes`
+    : s.empty?.running ? `Checking for empty files · ${s.empty.done}/${s.empty.total}`
     : s.lengths?.running ? `Checking lengths · ${s.lengths.done}/${s.lengths.total}` : wfStatusText(s) || "Idle";
   wfPoll(s);
   $("#act").innerHTML = s.activity.map(a => `<div><time>${new Date(a.t * 1000).toLocaleTimeString()}</time>${esc(a.msg)}</div>`).join("") || `<span class="sub">Nothing yet.</span>`;

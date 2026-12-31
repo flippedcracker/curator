@@ -349,6 +349,7 @@
           <option value="nosubs">No usable subtitles</option>
           <option value="new">Not processed yet</option>
           <option value="found">Words found</option>
+          <option value="waiting">Waiting for subtitles</option>
           <option value="ready">Ready to publish</option>
           <option value="published">Published</option>
           <option value="hasfilter">Has a filter file</option>
@@ -370,6 +371,9 @@
           <button class="primary" id="wfSaveWords">Save word list</button>
         </div>
         <p id="wfTryOut" style="margin:8px 0 0"></p>
+        <h3 style="margin-top:14px">Never mute</h3>
+        <p class="sub" style="margin:0 0 8px">These stay audible in every movie, even when a group above has them. Saved right away. One movie's own exceptions are on its page.</p>
+        <div class="row-flex" id="wfNever"></div>
       </div>
       <div class="bulk">
         <label class="row-flex"><input type="checkbox" class="chk" id="wfSelAll"> <span id="wfSelCount">0 selected</span></label>
@@ -446,6 +450,11 @@
         <input type="password" id="sLidarrKey" placeholder="Lidarr → Settings → General → API Key" autocomplete="off">
       </label>
       <h3 style="margin:8px 0 -6px">Content filter</h3>
+      <label>New movies
+        <select id="sWfAuto"><option value="find">Find the words, and leave publishing to me</option>
+          <option value="publish">Find the words and publish the filter</option><option value="off">Do nothing</option></select>
+        <span class="help">Starts when Radarr imports a movie or a library scan finds a new one. Without subtitles, it asks Bazarr and waits up to 3 days for them. A movie that already has a filter file is never published by itself.</span>
+      </label>
       <label>Speech model
         <select id="sWfModel"></select>
         <span class="help">Re-hears each subtitle line with a listed word. Small is a little more accurate and about 4× slower: on an older server, base takes about 7 s a line, small about 26 s. Downloaded on first use.</span>
@@ -1008,6 +1017,7 @@ async function loadSettings() {
   $("#sLidarrUrl").value = s.lidarr_url || "";
   $("#sLidarrKey").value = ""; $("#sLidarrKey").placeholder = s.lidarr_key_set ? "Saved. Type to replace." : "Lidarr → Settings → General → API Key";
   $("#sWfModel").innerHTML = s.wf_models.map(m => `<option ${m === s.wf_model ? "selected" : ""}>${esc(m)}</option>`).join("");
+  $("#sWfAuto").value = s.wf_auto || "find";
   $("#sWfThreads").value = s.wf_threads || 0;
   $("#sBzUrl").value = s.bazarr_url || "";
   $("#sBzKey").value = ""; $("#sBzKey").placeholder = s.bazarr_key_set ? "Saved. Type to replace." : "Bazarr → Settings → General → API Key";
@@ -1021,7 +1031,7 @@ $("#sSave").onclick = async () => {
   if ($("#sFanart").value.trim()) body.fanart_key = $("#sFanart").value.trim();
   body.lidarr_url = $("#sLidarrUrl").value.trim();
   if ($("#sLidarrKey").value.trim()) body.lidarr_key = $("#sLidarrKey").value.trim();
-  body.wf_model = $("#sWfModel").value;
+  body.wf_model = $("#sWfModel").value; body.wf_auto = $("#sWfAuto").value;
   const th = parseInt($("#sWfThreads").value, 10);
   if (!Number.isNaN(th)) body.wf_threads = th;
   body.bazarr_url = $("#sBzUrl").value.trim();

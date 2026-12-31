@@ -340,6 +340,15 @@ def build_mcf(meta, start, end, cues):
 
 
 # ------------------------------------------------------------------ the tool
+def norm_word(w):
+    """How a word is compared with the words never to mute: "God-damn" and "god damn" are the same."""
+    return re.sub(r"(?<=[a-z])[\s\-]+(?=[a-z])", " ", str(w).strip().lower())[:60]
+
+
+AUTO_EVERY = 600            # seconds between looks for subtitles that new movies are waiting for
+AUTO_GIVE_UP = 3 * 86400    # how long a new movie waits for them
+
+
 class Stopped(Exception):
     """Someone pressed Stop."""
 
@@ -368,9 +377,12 @@ class WordFilter:
         self._bazarr_ids = {}
         self.groups = self._load(self.dir / "words.json", None) or json.loads(json.dumps(DEFAULT_GROUPS))
         self.movies = self._load(self.dir / "movies.json", {})
+        self.never = self._load(self.dir / "never.json", [])     # words never muted in any movie
+        self.auto_wake = threading.Event()
         self.probes = self._load(self.probe_file, {})
         self._compile()
         threading.Thread(target=self._worker, daemon=True, name="wordfilter").start()
+        threading.Thread(target=self._auto_loop, daemon=True, name="wordfilter-auto").start()
 
     # ---------------------------------------------------------- storage
     @staticmethod
@@ -426,6 +438,155 @@ class WordFilter:
         with self.lock:
             self.movies.setdefault(item_id, {}).update(kw)
         self._save_movies()
+
+    # ---------------------------------------------------------- words never to mute
+    def set_never(self, item_id, word, everywhere, on=True):
+        """Never mute a word in this movie, or in any; or take that back. Turns off the mutes already found for
+        it. For any movie, choices made by hand elsewhere stay, and published filters that were up to date are
+        written again. Returns {"changed": movies, "published": filters written, "failed": filters that weren't}."""
+        word = norm_word(word)
+        if not word:
+            raise ValueError("Which word?")
+        filters, todo, changed = set(), [], 0
+        if everywhere:
+            try:
+                filters = set(os.listdir(self.filters_dir))
+            except OSError:
+                pass
+        with self.lock:
+            if everywhere:
+                self.never = sorted(({*self.never} | {word}) if on else ({*self.never} - {word}))
+            else:
+                st = self.state(item_id)
+                st["never"] = sorted(({*st.get("never", [])} | {word}) if on else ({*st.get("never", [])} - {word}))
+            items = {it["id"]: it for it in self.movie_items()} if everywhere else {}
+            for i in list(self.movies) if everywhere else [item_id]:
+                st, hit = self.movies[i], False
+                current = (st.get("published_at") or 0) >= max(st.get("processed_at") or 0, st.get("changed_at") or 0, 1)
+                excepted = {*self.never, *st.get("never", [])}
+                for h in st.get("hits") or []:
+                    if norm_word(h["word"]) != word:
+                        continue
+                    if on and (i == item_id or not h.get("by_hand")):
+                        hit |= bool(h.get("mute"))
+                        h["mute"], h["never"] = False, True
+                        h["by_hand"] = h["how"] == "by hand"      # times set by hand are still kept
+                    elif not on and h.get("never") and word not in excepted:
+                        del h["never"]
+                        h["mute"] = hit = True
+                if hit:
+                    changed += 1
+                    st["changed_at"] = time.time()
+                    if current and i in items and self.filter_file(items[i]).name in filters:
+                        todo.append(items[i])
+        if everywhere:
+            atomic_write(self.dir / "never.json", json.dumps(self.never))
+        self._save_movies()
+        failed = 0
+        for it in todo:
+            try:
+                self.publish(it)
+            except (ValueError, OSError) as e:
+                failed += 1                # stays "Ready to publish"
+                log.warning("Word filter: %s wasn't published again: %s", it["name"], e)
+        return {"changed": changed, "published": len(todo) - failed, "failed": failed}
+
+    # ---------------------------------------------------------- new movies, without being asked
+    def _file_sig(self, it):
+        st = self.video(it).stat()
+        return [st.st_size, int(st.st_mtime)]
+
+    def carry(self, old, new):
+        """A movie's file was replaced under a new name: its own word choices go along (its mutes don't fit)."""
+        with self.lock:
+            a = self.movies.get(old) or {}
+            keep = {k: a[k] for k in ("groups", "never") if a.get(k) is not None and k not in self.movies.get(new, {})}
+        if keep:
+            self.update(new, **keep)
+
+    def auto(self, it):
+        """Find the words in a new movie as soon as it has subtitles. Not when this very file was done before."""
+        if not self.groups_for(it["id"]):
+            return False
+        try:
+            sig = self._file_sig(it)
+        except OSError:
+            return False
+        st = self.state(it["id"])
+        if st.get("hits") is not None and (st["processed_file"] == sig if st.get("processed_file")
+                                           else sig[1] <= (st.get("processed_at") or 0)):
+            return False
+        self.update(it["id"], auto={"since": time.time(), "asked": False, "noted": False})
+        self.auto_wake.set()
+        return True
+
+    def _auto_done(self, item_id):
+        with self.lock:
+            had = (self.movies.get(item_id) or {}).pop("auto", None)
+        if had:
+            self._save_movies()
+
+    def auto_step(self):
+        """Start on every new movie that has subtitles by now; for the others, ask Bazarr once and go on waiting."""
+        with self.lock:
+            waiting = [i for i, st in self.movies.items() if st.get("auto")]
+        items = {it["id"]: it for it in self.movie_items()} if waiting else {}
+        for i in waiting:
+            a, it = (self.movies[i].get("auto") or {}), items.get(i)
+            if not a or self.job_of(i):
+                continue
+            expired = time.time() - a["since"] > AUTO_GIVE_UP
+            try:
+                sig = self._file_sig(it) if it else None
+            except OSError:
+                sig = None
+            if not sig:                                   # gone, or its disk is
+                if expired:
+                    self._auto_done(i)
+                continue
+            w = self.working(i)
+            if w and w.get("file") != sig and (w.get("file") or self.state(i).get("hits") is not None):
+                if w.get("edited"):                       # someone's work: not thrown away, and it may not fit
+                    self._auto_done(i)
+                    self.note(f"Word filter: {it['name']}: the movie file is new, but its subtitles were edited here. "
+                              "Check that they still fit, then find the words again", i)
+                    continue
+                (self.subs_dir / f"{self._key(i)}.json").unlink(missing_ok=True)
+                w = None
+            if w or any(s["usable"] and not s["forced"] for s in self.sources(it)):
+                self.enqueue("process", i, item=it, auto=True)
+                continue
+            if expired:
+                self._auto_done(i)
+                self.note(f"Word filter: {it['name']}: no English subtitles turned up in {AUTO_GIVE_UP // 86400} days, so no words were found", i)
+                continue
+            if not a.get("noted"):
+                a["noted"] = True
+                self.note(f"Word filter: {it['name']}: waiting for English subtitles", i)
+            if not a.get("asked") and self.setting("bazarr_url") and self.setting("bazarr_key"):
+                try:
+                    self.bazarr_search(it)
+                    a["asked"] = True
+                except ValueError as e:                   # Bazarr hears about new movies later than we do: asked again
+                    log.info("Word filter: %s: %s", it["name"], e)
+            self._save_movies()
+
+    def _auto_loop(self):
+        while True:
+            self.auto_wake.wait(AUTO_EVERY)
+            self.auto_wake.clear()
+            try:
+                self.auto_step()
+            except Exception:
+                log.exception("Word filter: looking after new movies failed")
+
+    def _auto_publish(self, it):
+        if self.setting("wf_auto") != "publish" or not self.word_ranges(it["id"]):
+            return
+        if self.filter_file(it).exists():
+            self.note(f"Word filter: {it['name']}: it already has a filter file, so the new mutes wait for you to publish them", it["id"])
+        else:
+            self.publish(it)
 
     def _key(self, item_id):
         return hashlib.sha1(item_id.encode()).hexdigest()[:16]
@@ -592,7 +753,7 @@ class WordFilter:
             raise ValueError("No subtitle lines could be read from it")
         old = self.working(it["id"]) or {}
         self._save_working(it["id"], {"source": key, "cues": cues, "edited": False,
-                                      "version": old.get("version", 0) + 1, "loaded_at": time.time()})
+                                      "file": self._file_sig(it), "version": old.get("version", 0) + 1, "loaded_at": time.time()})
         return cues
 
     def _ffmpeg_subs(self, args, duration=None):
@@ -689,12 +850,16 @@ class WordFilter:
         with self.lock:
             self.stops += 1
             n = len(self.queued) + bool(self.current)
+            for i in self.queued:                    # new movies too: Stop means stop
+                (self.movies.get(i) or {}).pop("auto", None)
             while True:
                 try:
                     self.jobs.get_nowait()
                 except queue.Empty:
                     break
             self.queued.clear()
+        if n:
+            self._save_movies()
         return n
 
     def _check(self, run=None):
@@ -730,6 +895,8 @@ class WordFilter:
                     self.note(f"Word filter: {it['name']}: read {n} subtitle lines", item_id)
                 elif action == "process":
                     self.process(it)
+                    if opts.get("auto"):
+                        self._auto_publish(it)
             except Stopped:
                 self.note(f"Word filter: {it['name']}: stopped", item_id)
             except Exception as e:
@@ -737,6 +904,8 @@ class WordFilter:
                 self.update(item_id, error=str(e))
                 self.note(f"Word filter: {it['name']}: {e}", item_id)
             finally:
+                if action == "process":
+                    self._auto_done(item_id)
                 with self.lock:
                     self.current = None
 
@@ -830,6 +999,7 @@ class WordFilter:
     def process(self, it):
         item_id = it["id"]
         p = self.probe(it)
+        sig = self._file_sig(it)
         w = self.working(item_id)
         if not w:
             srcs = [s for s in self.sources(it) if s["usable"] and not s["forced"]]
@@ -909,8 +1079,13 @@ class WordFilter:
                     and abs(h["start"] - deduped[-1]["start"]) < 0.3:
                 continue
             deduped.append(h)
+        with self.lock:
+            never = {*self.never, *self.state(item_id).get("never", [])}
+        for h in deduped:
+            if not h["by_hand"] and norm_word(h["word"]) in never:
+                h["mute"], h["never"] = False, True
         est = sum(h["how"] == "estimated" for h in deduped)
-        self.update(item_id, hits=deduped, processed_at=time.time(), processed_version=w.get("version", 0),
+        self.update(item_id, hits=deduped, processed_at=time.time(), processed_version=w.get("version", 0), processed_file=sig,
                     processed_groups=[g["id"] for g in groups], error=None, duration=p.get("duration"),
                     model=model.stem.replace("ggml-", ""))
         self.note(f"Word filter: {it['name']}: {len(deduped)} words found in {len(flagged)} lines"
@@ -923,6 +1098,8 @@ class WordFilter:
         h["mute"], h["by_hand"] = True, False
         if prev and prev.get("by_hand"):
             h["mute"], h["by_hand"] = prev["mute"], True
+            if prev.get("never"):
+                h["never"] = True
             if prev.get("how") == "by hand":
                 h["start"], h["end"], h["how"] = prev["start"], prev["end"], "by hand"
 
@@ -934,6 +1111,7 @@ class WordFilter:
             h = hits[idx]
             if mute is not None:
                 h["mute"] = bool(mute)
+                h.pop("never", None)
             if start is not None and end is not None and not 0 <= start < end:
                 raise ValueError("The end must be after the start")
             if start is not None and end is not None and 0 <= start < end:
@@ -1009,6 +1187,7 @@ class WordFilter:
                 if c.get("kind") == "word" and 0 <= int(c.get("index", -1)) < len(hits):
                     h = hits[int(c["index"])]
                     h["mute"], h["by_hand"] = bool(c.get("on")), True
+                    h.pop("never", None)          # this one was decided by hand
                 elif c.get("kind") == "other" and c.get("key") in other:
                     other[c["key"]]["on"] = bool(c.get("on"))
                 else:
@@ -1274,7 +1453,7 @@ class WordFilter:
                 "hits": None if hits is None else sum(1 for h in hits if h.get("mute")),
                 "estimated": sum(1 for h in hits or [] if h["how"] == "estimated" and h.get("mute")),
                 "other_on": sum(o["on"] for o in other), "other_off": sum(not o["on"] for o in other), "skips_on": sum(x["on"] for x in skips),
-                "has_filter": Path(it["file"]).stem + ".mcf" in filters}
+                "waiting": bool(st.get("auto")) and not job, "has_filter": Path(it["file"]).stem + ".mcf" in filters}
 
     def rows(self, items):
         try:
@@ -1301,7 +1480,7 @@ class WordFilter:
         p = self.probe(it) or {}
         audio = self._audio_stream(p)
         return {"row": self.rows([it])[0], "sources": self.sources(it, fresh), "working": w, "flags": flags,
-                "hits": st.get("hits"), "groups": st.get("groups"), "processed_at": st.get("processed_at"),
+                "hits": st.get("hits"), "groups": st.get("groups"), "never": st.get("never") or [], "never_all": list(self.never), "processed_at": st.get("processed_at"),
                 "processed_groups": st.get("processed_groups"), "model": st.get("model"),
                 "stale": bool(w and st.get("hits") is not None and st.get("processed_version") != w.get("version")),
                 "published_at": st.get("published_at"), "existing": old, "job": self.job_of(it["id"]),

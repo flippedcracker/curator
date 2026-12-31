@@ -50,6 +50,7 @@ DEFAULT_SETTINGS = {
     "lidarr_url": "",      # e.g. http://192.168.1.10:8686: Lidarr's MusicBrainz ids for each folder
     "lidarr_key": "",
     "wf_model": "base.en",  # whisper model for the word filter: tiny.en, base.en or small.en
+    "wf_auto": "find",     # new movies: "find" the words, find them and "publish" the filter, or "off"
     "wf_threads": 0,       # whisper threads (0 = up to 12)
     "bazarr_url": "",      # e.g. http://192.168.1.65:6767: ask Bazarr to find missing subtitles
     "bazarr_key": "",
@@ -131,9 +132,12 @@ def run_scan():
             for it in music.scan_music(MUSIC_DIR):
                 items[it["id"]] = it
         with lock:
+            before = index["items"] if index["scanned_at"] else None
             index["items"] = items
             index["scanned_at"] = time.time()
         settle_replacements()
+        if before is not None:
+            new_movies(before, items)
         save_index()
         if wf:
             movies = [it for it in items.values() if it["kind"] == "movie"]
@@ -150,6 +154,44 @@ def run_scan():
         note("Library scan failed; see the container log")
     finally:
         index["scanning"] = False
+
+
+def new_movies(before: dict, items: dict):
+    """After a full scan: movies that weren't there before get their content filter started."""
+    if not wf:
+        return
+    new = [it for i, it in items.items() if it["kind"] == "movie" and i not in before]
+    gone = {}
+    for i, it in before.items():
+        if it["kind"] == "movie" and i not in items:
+            gone.setdefault(Path(it["file"]).parent.as_posix(), []).append(i)
+    for it in new:
+        old = gone.get(Path(it["file"]).parent.as_posix(), [])
+        if len(old) == 1 and it["own_folder"]:
+            wf.carry(old[0], it["id"])
+    threading.Thread(target=auto_filter, args=(new,), daemon=True, name="wf-new").start()
+
+
+AUTO_FILTER_MAX = 50      # more new movies than this at once is a library that was moved, not downloads
+
+
+def auto_filter(movies: list):
+    """Find the words to mute in these new movies, unless that's switched off."""
+    if not wf or not movies or setting("wf_auto") == "off":
+        return
+    if len(movies) > AUTO_FILTER_MAX:
+        note(f"Word filter: {len(movies)} new movies at once, so none were started. Pick them on the Content filter tab")
+        return
+    n = 0
+    for it in movies:
+        try:
+            share, _ = empties.get(MOVIES_DIR / it["file"])
+            if not holes.percent(share or 0):         # a damaged file gets replaced anyway
+                n += wf.auto(it)
+        except Exception:
+            log.exception("Word filter: couldn't start on %s", it["name"])
+    if n:
+        log.info("Word filter: %d new movie(s) to look at", n)
 
 
 # ------------------------------------------------------------------ empty-file check
@@ -310,6 +352,9 @@ def sync_folder(kind: str, rel: str):
     save_index()
     if moved:
         save_store()
+        if wf:
+            for a, b in moved.items():
+                wf.carry(a, b)
     for i, name in names.items():
         if i in store["replacing"]:
             continue                          # said when it was deleted
@@ -338,10 +383,12 @@ def settle_replacements():
                 if i != old and i not in store["matches"] and old in store["matches"]:
                     store["matches"][i] = store["matches"].pop(old)
                 del store["replacing"][old]
-                done.append((i, x["name"]))
+                done.append((i, x["name"], old))
                 break
-    for i, name in done:
+    for i, name, old in done:
         note(f"{name}: the new file is here", i)
+        if wf and i != old:
+            wf.carry(old, i)
     if done:
         save_store()
 
@@ -442,6 +489,7 @@ def check_title(item_id: str):
 # ------------------------------------------------------------------ messages from Radarr and Sonarr
 HOOK_WAIT = 20                                # seconds of quiet before a folder is scanned: a season pack sends many
 hook_due = {}                                 # (kind, folder) -> when to scan it
+hook_imports = set()                          # those of them that got a new file
 hook_wake = threading.Event()
 replace_lock = threading.Lock()
 
@@ -478,6 +526,8 @@ def hook_event(body: dict) -> str:
             return "no such folder here"      # nothing downloaded yet, or not in Curator's folders
         with lock:
             hook_due[(kind, rel)] = time.time() + HOOK_WAIT
+            if event == "Download":
+                hook_imports.add((kind, rel))
         hook_wake.set()
         log.info("%s: %s, will scan %s", body.get("instanceName") or key, event, rel)
         return "queued"
@@ -488,6 +538,8 @@ def scan_due() -> float | None:
     """Scan the folders whose time has come. Returns how long until the next one, None when there is none."""
     with lock:
         due = [] if index["scanning"] else [k for k, t in hook_due.items() if t <= time.time()]   # a full scan would undo it
+        imported = {k for k in due if k in hook_imports}
+        hook_imports.difference_update(imported)
         for k in due:
             del hook_due[k]
     for kind, rel in due:
@@ -501,6 +553,8 @@ def scan_due() -> float | None:
                      + (f". About {pct}% of the file is empty; it needs downloading again" if pct else ""), i)
                 if setting("auto_write"):
                     auto_fill([it])
+                if kind == "movie" and (kind, rel) in imported:
+                    auto_filter([it])
         except Exception as e:
             log.exception("Scanning %s failed", rel)
             note(f"{rel}: scan failed ({getattr(e, 'detail', None) or e})")
@@ -1592,6 +1646,7 @@ class SettingsIn(BaseModel):
     lidarr_url: str | None = None
     lidarr_key: str | None = None
     wf_model: str | None = None
+    wf_auto: str | None = None
     wf_threads: int | None = None
     bazarr_url: str | None = None
     bazarr_key: str | None = None
@@ -1609,7 +1664,7 @@ def settings_view():
             "marker_api_key": s.get("marker_api_key"),
             "fanart_key_set": bool(s.get("fanart_key")), "lidarr_url": s.get("lidarr_url") or "",
             "lidarr_key_set": bool(s.get("lidarr_key")),
-            "wf_model": s.get("wf_model") or "base.en", "wf_threads": s.get("wf_threads") or 0,
+            "wf_model": s.get("wf_model") or "base.en", "wf_threads": s.get("wf_threads") or 0, "wf_auto": setting("wf_auto"),
             "wf_models": list(wordfilter.MODELS), "bazarr_url": s.get("bazarr_url") or "",
             "bazarr_key_set": bool(s.get("bazarr_key")), "filters_dir": str(wf.filters_dir) if wf else "",
             "arrs": arrs.view(), "hook_key": s.get("hook_key"), "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
@@ -1650,6 +1705,8 @@ def post_settings(body: SettingsIn):
             s["lidarr_key"] = body.lidarr_key.strip()
         if body.wf_model in wordfilter.MODELS:
             s["wf_model"] = body.wf_model
+        if body.wf_auto in ("off", "find", "publish"):
+            s["wf_auto"] = body.wf_auto
         if body.wf_threads is not None:
             s["wf_threads"] = max(0, min(64, body.wf_threads))
         if body.bazarr_url is not None:
@@ -1753,7 +1810,7 @@ def wf_detail(id: str, fresh: bool = False):
 
 @app.get("/api/wf/words")
 def wf_words():
-    return {"groups": wf.word_groups()}
+    return {"groups": wf.word_groups(), "never": list(wf.never)}
 
 
 class WordGroups(BaseModel):
@@ -1763,6 +1820,21 @@ class WordGroups(BaseModel):
 @app.put("/api/wf/words")
 def wf_set_words(body: WordGroups):
     return {"groups": wf.set_groups(body.groups)}
+
+
+class WfNever(BaseModel):
+    word: str
+    id: str | None = None         # the movie it was asked on; needed unless everywhere
+    everywhere: bool = False
+    on: bool = True               # False: may be muted again
+
+
+@app.post("/api/wf/never")
+def wf_never(body: WfNever):
+    if body.id or not body.everywhere:
+        wf_movie(body.id or "")
+    r = wf_call(wf.set_never, body.id, body.word, body.everywhere, body.on)
+    return {**r, "never": list(wf.never)}
 
 
 class WfSource(BaseModel):

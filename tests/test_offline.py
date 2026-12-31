@@ -6,6 +6,7 @@
 import os
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -899,6 +900,66 @@ def test_arr_hook():
     main.rescan_title("show:shows-horror/Chucky")
 
 
+def test_auto_filter():
+    """Only a movie that is new, or got a new file, has its content filter started; damaged ones and a moved library don't."""
+    if not main.index["items"]:
+        test_end_to_end()
+    started, carried = [], []
+
+    class Filter:
+        auto = staticmethod(lambda it: started.append(it["name"]) or True)
+        carry = staticmethod(lambda a, b: carried.append((a, b)))
+        sources = staticmethod(lambda it, fresh=False: [])
+        rows = staticmethod(lambda items: [])
+    main.store["settings"]["hook_key"] = "hook"
+    d = main.MOVIES_DIR / "movies/Fresh (2007)"
+    d.mkdir()
+    was, main.wf = main.wf, Filter()
+
+    def hook(event, folder="/movies/Fresh (2007)"):
+        main.hook_event({"eventType": event, "movie": {"folderPath": folder}})
+        for k in main.hook_due:
+            main.hook_due[k] = 0
+        main.scan_due()
+    try:
+        (d / "Fresh (2007) A.mkv").write_bytes(os.urandom(1 << 20))
+        hook("Rename")
+        assert not started
+        hook("Download")
+        assert started == ["Fresh (2007)"] or len(started) == 1, started
+        started.clear()
+        (d / "Fresh (2007) A.mkv").rename(d / "Fresh (2007) B.mkv")            # an upgrade under a new name
+        hook("Download")
+        assert len(started) == 1 and carried == [("movie:movies/Fresh (2007)/Fresh (2007) A.mkv", "movie:movies/Fresh (2007)/Fresh (2007) B.mkv")]
+        started.clear()
+        (d / "Fresh (2007) B.mkv").write_bytes(bytes(12 << 20))                # damaged
+        os.utime(d / "Fresh (2007) B.mkv", (1_600_000_000, 1_600_000_000))
+        hook("Download")
+        assert not started
+        assert not main.hook_imports
+
+        items = dict(main.index["items"])
+        one = next(i for i, x in items.items() if x["kind"] == "movie" and "Heat" in i)
+        run = lambda ms: (started.clear(), main.auto_filter(ms), list(started))[2]
+        assert len(run([items[one]])) == 1 and run([items[one]] * 51) == []
+        main.store["settings"]["wf_auto"] = "off"
+        assert run([items[one]]) == []
+        main.store["settings"]["wf_auto"] = "find"
+        main.new_movies({i: x for i, x in items.items() if i != one}, items)   # a full scan: only the one that wasn't there
+        for _ in range(50):
+            if started:
+                break
+            time.sleep(0.05)
+        assert len(started) == 1 and "Heat" in started[0], started
+    finally:
+        main.wf = was
+        main.store["settings"].pop("wf_auto", None)
+        for f in d.iterdir():
+            f.unlink()
+        d.rmdir()
+        main.sync_folder("movie", "movies/Fresh (2007)")
+
+
 def test_replace():
     """Replacing deletes only a file that is damaged right now and is the one Radarr has, then searches."""
     import urllib.request as ur
@@ -1100,6 +1161,7 @@ if __name__ == "__main__":
     test_file_info()
     test_scan_title()
     test_arr_hook()
+    test_auto_filter()
     test_replace()
     test_title_files()
     test_auto_fill()

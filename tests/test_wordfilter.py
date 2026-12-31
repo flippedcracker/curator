@@ -207,6 +207,110 @@ def test_process_publish():
     assert sorted(h["how"] for h in wf.state(ITEM["id"])["hits"]) == ["by hand", "estimated", "estimated"]
 
 
+def test_never():
+    """A word is never muted in one movie or in any; choices made by hand and published files are respected."""
+    hits = lambda: wf.state(ITEM["id"])["hits"]
+    of = lambda w: [h for h in hits() if h["word"].lower() == w]
+    muted = lambda: [c for c in wfm.parse_mcf(wf.filter_file(ITEM).read_text())["cues"] if c["ours"]]
+    os.environ["FAKE_WORDS"] = "[]"
+    for h in hits():
+        h.update(mute=True, by_hand=False, how="heard")
+    run_job("process")
+    wf.publish(ITEM)
+    n = len(muted())
+    assert of("fuck")[0]["mute"] and n
+    r = wf.set_never(ITEM["id"], " Fuck ", False)
+    assert r == {"changed": 1, "published": 0, "failed": 0} and not of("fuck")[0]["mute"]
+    assert wf.rows([ITEM])[0]["state"] == "ready" and len(muted()) == n                 # one movie: publishing is asked for
+    assert all(h["mute"] for h in hits() if h["word"].lower() != "fuck")                # "motherfucker" is another word
+    run_job("process")
+    assert not of("fuck")[0]["mute"] and wf.detail(ITEM)["never"] == ["fuck"]           # and after finding them again
+    i = hits().index(of("fuck")[0])
+    wf.set_mutes(ITEM["id"], [{"kind": "word", "index": i, "on": True}])                # this one, by hand, all the same
+    run_job("process")
+    assert of("fuck")[0]["mute"]
+    wf.set_never(None, "fuck", True)                                                    # from the word list: that choice stays
+    assert of("fuck")[0]["mute"]
+    wf.set_never(ITEM["id"], "fuck", False)                                             # said on this movie: the last word
+    assert not of("fuck")[0]["mute"]
+    assert wf.set_never(ITEM["id"], "fuck", False, on=False)["changed"] == 0 and not of("fuck")[0]["mute"]   # still never in any
+    wf.publish(ITEM)
+    n = len(muted())
+    r = wf.set_never(None, "fuck", True, on=False)
+    assert r["published"] == 1 and of("fuck")[0]["mute"] and len(muted()) == n + 1      # every movie: the file follows
+    assert wf.rows([ITEM])[0]["state"] == "published" and wf.never == []
+    assert wfm.norm_word("God-damn") == wfm.norm_word("god  damn")
+    try:
+        wf.set_never(None, "  ", True)
+        raise AssertionError("took an empty word")
+    except ValueError:
+        pass
+
+
+def test_auto():
+    """New movies: found once there are subtitles, published only when asked to and never over a filter."""
+    d = MOVIES / "movies" / "New (2021)"
+    d.mkdir()
+    v = d / "New (2021).mkv"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(VIDEO), "-map", "0:v", "-map", "0:a", "-c", "copy", str(v)], check=True)
+    new = {**ITEM, "id": "movie:movies/New (2021)/New (2021).mkv", "name": "New (2021)", "file": "movies/New (2021)/New (2021).mkv"}
+    asked = []
+    w = wfm.WordFilter(MOVIES, tmp / "data3", tmp / "cache3", settings.get, lambda m, i=None: notes.append(m), lambda: [new], lambda it: {"title": "New"})
+    w.bazarr_search = lambda it: asked.append(it["id"])
+    st = lambda: w.state(new["id"])
+
+    def until(what):
+        for _ in range(100):
+            if what():
+                return
+            time.sleep(0.1)
+        raise AssertionError((notes[-3:], st()))
+    settings.update(bazarr_url="http://x", bazarr_key="k", wf_auto="find")
+    try:
+        assert w.auto(new)
+        until(lambda: asked and (st().get("auto") or {}).get("asked"))
+        w.auto_step()
+        assert len(asked) == 1 and w.rows([new])[0]["waiting"] and st().get("hits") is None      # asked once, still waiting
+        (d / "New (2021).en.srt").write_text(SRT)
+        w.auto_step()
+        until(lambda: not st().get("auto") and not w.job_of(new["id"]))
+        assert len(st()["hits"]) == 3 and not w.filter_file(new).exists() and w.rows([new])[0]["state"] == "ready"
+        assert not w.auto(new)                                                 # the same file: done before
+
+        settings["wf_auto"] = "publish"
+        os.utime(v, (1_600_000_000, 1_600_000_000))                            # another file under the same name
+        assert w.auto(new)
+        until(lambda: not st().get("auto") and not w.job_of(new["id"]))
+        assert w.filter_file(new).exists()
+        before = w.filter_file(new).read_text()
+        os.utime(v, (1_600_000_100, 1_600_000_100))
+        w.set_never(new["id"], "fuck", False)
+        assert w.auto(new)
+        until(lambda: not st().get("auto") and not w.job_of(new["id"]))
+        assert w.filter_file(new).read_text() == before and "already has a filter" in notes[-1]
+
+        cues = w.working(new["id"])["cues"]
+        w.save_cues(new["id"], [[a, b, t + " x"] for a, b, t in cues])         # edited by hand: a new file doesn't discard that
+        os.utime(v, (1_600_000_200, 1_600_000_200))
+        w.auto(new)
+        until(lambda: not st().get("auto"))
+        assert w.working(new["id"])["edited"] and "edited here" in notes[-1]
+
+        w.carry(new["id"], "movie:other")
+        assert w.movies["movie:other"] == {"never": ["fuck"]}
+        (d / "New (2021).en.srt").unlink()
+        w.movies[new["id"]] = {"auto": {"since": time.time() - 4 * 86400}}     # waited long enough
+        (w.subs_dir / f"{w._key(new['id'])}.json").unlink()
+        w.auto_step()
+        assert "auto" not in st() and "no English subtitles" in notes[-1]
+        for g in w.groups:
+            g["on"] = False
+        assert not w.auto(new)                                                 # nothing to look for
+    finally:
+        for k in ("bazarr_url", "bazarr_key", "wf_auto"):
+            settings.pop(k)
+
+
 def test_editing():
     w = wf.working(ITEM["id"])
     cues = [list(c) for c in w["cues"]]

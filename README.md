@@ -157,6 +157,14 @@ Settings → Playback → Content Filtering → list source to
   are on, off, found here, from the file or estimated, and everything shown
   can be switched on or off at once. Choices survive processing again, and
   mutes switched off stay listed, so they can be switched back on.
+- **Never mute.** A word can be left alone in one movie (a character called
+  Dick) or in every movie, from any of its mutes or the word list. Its mutes
+  stay listed, switched off; one switched on by hand is still muted. For every
+  movie, published filters that were up to date are written again.
+- **New movies** get their words found by themselves, when Radarr imports one or
+  a library scan finds one. Without subtitles, Curator asks Bazarr and waits up
+  to 3 days. Settings chooses whether the filter is also published (never over
+  a filter file that is already there), or switches this off.
 - **Publishing** writes the `.mcf` with the mutes that are on. Scene skips are
   kept as they are. When something else (the skill) rewrites the file, its
   mutes are read in again, keeping the switches of those at the same times.

@@ -139,9 +139,9 @@ class Arrs:
             log.warning("Could not save the Radarr/Sonarr lists: %s", e)
 
     # ------------------------------------------------------------ matching
-    def find(self, server, folder: str | None, ids: dict):
-        """(entry, same_folder) or (None, False). folder: the title's folder here, or None when it
-        shares its folder with others."""
+    def find(self, server, folder: str, ids: dict, shared=False):
+        """(entry, same_folder) or (None, False). shared: the folder holds other video files too, so it
+        only counts when it is exactly the entry's folder (a movie in two parts) and no id says otherwise."""
         m = self.maps.get(server["id"])
         if not m:
             return None, False
@@ -149,10 +149,10 @@ class Arrs:
         def same_ids(e):
             pairs = [(str(ids[k]), str(e[k + "Id"])) for k in ("tmdb", "imdb", "tvdb") if ids.get(k) and e.get(k + "Id")]
             return all(a == b for a, b in pairs)
-        if folder:
-            e = m["two"].get(tail(folder, 2))
-            if e:
-                return e, True
+        e = m["two"].get(tail(folder, 2))
+        if e and (not shared or same_ids(e)):
+            return e, True
+        if not shared:
             near = [e for e in m["one"].get(tail(folder, 1), []) if same_ids(e)]
             # The same folder name under another parent is another copy (one Radarr for HD, one for UHD).
             if len(near) == 1:
@@ -163,12 +163,12 @@ class Arrs:
                 return e, False
         return None, False
 
-    def entries(self, kind: str, folder, ids: dict) -> list:
+    def entries(self, kind: str, folder, ids: dict, shared=False) -> list:
         """[(server, entry, same_folder)], the ones for this very folder first."""
         out = []
         for s in self.servers():
             if KIND[s["type"]] == kind:
-                e, same = self.find(s, folder, ids)
+                e, same = self.find(s, folder, ids, shared)
                 if e:
                     out.append((s, e, same))
         return sorted(out, key=lambda x: not x[2])
@@ -221,7 +221,7 @@ class Arrs:
             out["error"] = str(e)
         return out
 
-    def episodes(self, folder, ids: dict) -> dict | None:
+    def episodes(self, folder, ids: dict, shared=False) -> dict | None:
         """(season, episode) -> Sonarr's episode, for the first Sonarr that has the show."""
         for s, e, _ in self.entries("show", folder, ids):
             return {(x["seasonNumber"], x["episodeNumber"]): x for x in fetch(s, "episode", 20, seriesId=e["id"])}

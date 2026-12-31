@@ -352,10 +352,10 @@ def known_ids(it) -> dict:
 
 
 def arr_key(it):
-    """(folder, ids) for finding a title in Radarr or Sonarr; no folder when it shares one with others."""
+    """(folder, ids, shares its folder with other videos) for finding a title in Radarr or Sonarr."""
     if it["kind"] == "movie":
-        return (str(Path(it["file"]).parent) if it["own_folder"] else None), known_ids(it)
-    return it["file"], known_ids(it)
+        return str(Path(it["file"]).parent), known_ids(it), not it["own_folder"]
+    return it["file"], known_ids(it), False
 
 
 def art_file(it, kind):

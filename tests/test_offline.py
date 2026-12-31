@@ -743,6 +743,10 @@ def test_arr():
         assert main.view(alien)["arr"] is True
         main.store["matches"].pop(alien["id"])
 
+        # A movie in two parts shares its folder with itself: linked by that folder, unless an id says it's another movie.
+        find = lambda ids: main.arrs.find(main.arrs.servers()[0], "movies/Heat (1995)", ids, shared=True)
+        assert find({})[1] and find({"tmdb": "949"})[1] and find({"tmdb": "5"}) == (None, False)
+
         r = main.title_arr(chucky["id"])["entries"][0]
         assert r["url"] == c + "/series/chucky" and (r["files"], r["wanted"]) == (3, 4)
         season = main.title_season(chucky["id"], 1)["episodes"]

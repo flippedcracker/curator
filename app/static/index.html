@@ -111,6 +111,7 @@
   .path { overflow-wrap: anywhere; }
   .alert { position: relative; background: #2c1c1b; border-top: 1px solid #5c2f2c; color: #f0b7b2; padding: 10px 20px; }
   .alert .row-flex { margin-top: 8px; }
+  .dmg td:last-child { text-align: right; } .dmg td { overflow-wrap: anywhere; } .eps .tEpReplace { height: 26px; padding: 0 8px; }
   button.danger { background: #7d2f2a; border-color: var(--bad); color: #fff; } button.danger:hover:not(:disabled) { background: #97392f; }
   #tRemove { display: inline-flex; align-items: center; gap: 6px; } #tRemove:hover { color: var(--bad); border-color: var(--bad); }
   #rmDialog { background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(560px, calc(100vw - 32px)); box-sizing: border-box; }
@@ -443,7 +444,7 @@
       </label>
       <h3 style="margin:8px 0 -6px">Radarr and Sonarr</h3>
       <div>
-        <p class="help" style="margin:0 0 8px">Each title's page then shows its status there and links to it. Curator only reads from them, except when you replace a damaged movie or remove a title. The API key is under Settings → General in each one.</p>
+        <p class="help" style="margin:0 0 8px">Each title's page then shows its status there and links to it. Curator only reads from them, except when you replace a damaged file or remove a title. The API key is under Settings → General in each one.</p>
         <div id="sArrs"></div>
         <div class="row-flex"><button id="sArrR">Add a Radarr</button><button id="sArrS">Add a Sonarr</button></div>
         <p class="help" style="margin:10px 0 0"><b>New files straight away.</b> Radarr and Sonarr can tell Curator when a file is imported, replaced, renamed or deleted, and Curator then scans just that title.

@@ -1083,6 +1083,105 @@ def test_empty_episodes():
         main.sync_folder("show", "shows-horror/Chucky")
 
 
+def test_replace_episodes():
+    """Replacing episodes deletes only files that are damaged right now and that Sonarr has, then searches for just those."""
+    import urllib.request as ur
+    from fastapi import HTTPException
+    import fake_arr
+    if not main.index["items"]:
+        test_end_to_end()
+    size, old = 12 << 20, 1_600_000_000
+    d = main.TV_DIR / "shows-horror/Holey (2001)"
+    (d / "Season 01").mkdir(parents=True)
+    show = "show:shows-horror/Holey (2001)"
+
+    def put(name, data=None):
+        f = d / "Season 01" / name
+        f.write_bytes(bytes(size) if data is None else data)
+        os.utime(f, (old, old))
+        return f"shows-horror/Holey (2001)/Season 01/{name}"
+    a, b, c = put("Holey - S01E01 - a.mkv"), put("Holey - S01E02-E03 - b.mkv"), put("Holey - S01E04 - c.mkv", os.urandom(size))
+    unknown, twin = put("Holey - S01E05 - e.mkv"), put("Holey - S01E01 - other copy.mkv", os.urandom(size))
+    main.sync_folder("show", "shows-horror/Holey (2001)")
+    rec = lambda i, p: {"id": i, "relativePath": "Season 01/" + p.split("/")[-1], "size": size}
+    files = [rec(11, a), rec(12, b), rec(14, c)]
+    eps = [{"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "episodeFileId": f} for n, f in ((1, 11), (2, 12), (3, 12), (4, 14), (5, 0))]
+    broken = set()
+
+    def change(method, path, body):
+        if path in broken:
+            return False
+        if method == "DELETE":
+            (main.TV_DIR / {"episodefile/11": a, "episodefile/12": b}[path]).unlink()
+        return True
+    series = {"id": 1, "title": "Holey", "titleSlug": "holey", "path": "/tv/shows-horror/Holey (2001)", "monitored": True}
+    stubbed, ur.urlopen = ur.urlopen, REAL_URLOPEN
+    url, seen, stop = fake_arr.start({"series": [series], "series/1": series, "episodefile": files, "episode": eps, "config/mediamanagement": {"recycleBin": ""}, "on change": change})
+    main.store["settings"]["arrs"] = [{"id": "s", "type": "sonarr", "name": "Sonarr", "url": url, "key": fake_arr.KEY, "link": ""}]
+    changes = lambda: [x for x in seen if x[0] != "GET"]
+    body = lambda *p: main.ReplaceEpisodes(id=show, server="s", paths=list(p))
+
+    def refused(code, why, *p):
+        try:
+            main.replace_episodes(body(*p))
+            raise AssertionError("replaced it anyway")
+        except HTTPException as e:
+            assert e.status_code == code and why in e.detail, e.detail
+    try:
+        main.arrs.refresh()
+        r = main.replace_episodes_check(body(a, b, c, unknown, "shows-horror/Chucky/x.mkv"))
+        assert [(f["path"], f["empty"]) for f in r["files"]] == [(a, 100), (b, 100)] and r["monitored"] and r["recycle_bin"] == ""
+        assert [w.split(".")[0] for _, w in r["skipped"]] == ["it has no empty parts any more", "Sonarr doesn't know this file", "it isn't in this show's folder any more"], r["skipped"]
+        refused(409, "no empty parts", c)
+        refused(409, "doesn't know this file", unknown)
+        files[0]["size"] += 1
+        refused(409, "doesn't know this file", a)
+        files[0]["size"] -= 1
+        files[0]["relativePath"] = files[0]["relativePath"].replace("Season 01", "Season 02")
+        refused(409, "doesn't know this file", a)
+        files[0]["relativePath"] = files[0]["relativePath"].replace("Season 02", "Season 01")
+        assert not changes()
+        broken.add("episodefile/11")
+        refused(502, "Nothing was deleted", a)
+        assert [x[:2] for x in changes()] == [("DELETE", "episodefile/11")] and not main.store["replacing"]
+        broken.clear()
+        seen.clear()
+
+        broken.add("episodefile/12")                                       # the second can't be deleted: the first is still searched for
+        r = main.replace_episodes(body(a, b))
+        assert r["deleted"] == 1 and "not every file" in r["warning"]
+        assert changes()[-1] == ("POST", "command", {"name": "EpisodeSearch", "episodeIds": [101]})
+        assert (main.TV_DIR / b).exists() and [w["name"] for w in main.jobs_status()["replacing"]] == ["Holey (2001) S01E01"]
+        broken.clear()
+        seen.clear()
+        r = main.replace_episodes(body(b))                                 # one file, two episodes
+        assert r["warning"] is None and changes() == [("DELETE", "episodefile/12", None), ("PUT", "episode/monitor", {"episodeIds": [102, 103], "monitored": True}),
+                                                      ("POST", "command", {"name": "EpisodeSearch", "episodeIds": [102, 103]})]
+        main.sync_folder("show", "shows-horror/Holey (2001)")
+        assert len(main.store["replacing"]) == 2                           # the other copy of E01 was there before: still waiting
+        put("Holey - S01E03 - new.mkv", os.urandom(size))
+        main.sync_folder("show", "shows-horror/Holey (2001)")
+        assert [w["path"] for w in main.store["replacing"].values()] == [a]
+        put("Holey - S01E01 - a.mkv", os.urandom(size + 5))                # the same name again, another file
+        main.sync_folder("show", "shows-horror/Holey (2001)")
+        assert not main.store["replacing"]
+
+        put("Holey - S01E01 - a.mkv")
+        main.sync_folder("show", "shows-horror/Holey (2001)")
+        broken.add("command")
+        assert "search didn't start" in main.replace_episodes(body(a))["warning"]
+        assert main.jobs_status()["replacing"][0]["warning"].startswith("The search didn't start: Sonarr")
+        main.forget_titles([main.get_item(show)])
+        assert not main.store["replacing"]
+    finally:
+        stop()
+        ur.urlopen = stubbed
+        main.store["settings"]["arrs"] = []
+        import shutil
+        shutil.rmtree(d)
+        main.sync_folder("show", "shows-horror/Holey (2001)")
+
+
 def test_cleanup():
     """Leftovers are listed by strict rules, and only what is listed and unchanged is ever deleted."""
     import tempfile as tf
@@ -1420,6 +1519,7 @@ if __name__ == "__main__":
     test_replace()
     test_title_files()
     test_empty_episodes()
+    test_replace_episodes()
     test_cleanup()
     test_remove()
     test_auto_fill()

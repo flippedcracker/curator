@@ -3,7 +3,7 @@
 Any number of servers can be set up (say, one Radarr for HD and one for UHD). Each one's library is
 fetched as a whole and kept as a trimmed copy, so the lists here never wait for it; opening a title
 asks for that one entry again, with its download queue. Curator only reads from them, except when a
-person asks for a damaged movie to be replaced (replace_file) or a title to be removed (remove).
+person asks for a damaged movie or episode to be replaced (replace_file, replace_episodes) or a title to be removed (remove).
 
 They usually see the media under other paths ("/movies-uhd/Heat (1995)", "/tv/shows/24"), so entries
 are matched by the last folders of the path, then by TMDB, IMDb or TVDB id.
@@ -90,6 +90,45 @@ def movie_file(server: dict, entry: dict, name: str, size: int) -> dict:
     if tail(f.get("relativePath") or f.get("path"), 1) != name.lower() or f.get("size") != size:
         raise ArrError(f"{server['name']} has another file for this movie. Use Refresh & Scan there first.")
     return f
+
+
+def episode_files(server: dict, entry: dict):
+    """(is the show monitored, {file name, lower case: [(Sonarr's file record, [ids of the episodes in it])]})."""
+    with ThreadPoolExecutor(3) as pool:
+        show = pool.submit(fetch, server, f"series/{entry['id']}", 20)
+        files = pool.submit(fetch, server, "episodefile", 30, seriesId=entry["id"])
+        episodes = pool.submit(fetch, server, "episode", 30, seriesId=entry["id"]).result()
+        show, files = show.result(), files.result()
+    of = {}
+    for e in episodes:
+        if e.get("episodeFileId"):
+            of.setdefault(e["episodeFileId"], []).append(e["id"])
+    out = {}
+    for f in files:
+        out.setdefault(tail(f.get("relativePath") or f.get("path"), 1), []).append((f, of.get(f["id"], [])))
+    return bool(show.get("monitored")), out
+
+
+def replace_episodes(server: dict, files: list):
+    """Delete these [(file id, episode ids)] and have Sonarr look for new ones. Returns (how many were deleted, what
+    went wrong or None). The search is for the deleted ones, also when a later one couldn't be."""
+    done, problem = 0, None
+    ids = []
+    for file_id, episodes in files:
+        try:
+            call(server, "DELETE", f"episodefile/{file_id}")
+        except ArrError as e:
+            problem = f"not every file was deleted: {e}"
+            break
+        done += 1
+        ids += episodes
+    if ids:
+        try:
+            call(server, "PUT", "episode/monitor", {"episodeIds": ids, "monitored": True})
+            call(server, "POST", "command", {"name": "EpisodeSearch", "episodeIds": ids})
+        except ArrError as e:
+            problem = f"the search didn't start: {e}"
+    return done, problem
 
 
 def recycle_bin(server: dict) -> str:

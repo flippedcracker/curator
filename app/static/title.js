@@ -64,7 +64,7 @@ async function openItem(id, fresh = false) {
 // The slower parts, each shown as it arrives.
 function loadParts(id) {
   const part = (key, path) => api(`/api/title/${path}?id=${encodeURIComponent(id)}`).catch(e => ({error: e.message}))
-    .then(r => { if (tp?.id === id) { tp[key] = r; renderHero(); renderOverview(); if (key === "file") renderFiles(); if (key === "arr") renderEpisodes(); } });
+    .then(r => { if (tp?.id === id) { tp[key] = r; renderHero(); renderOverview(); if (key === "file" || key === "arr") renderFiles(); if (key === "arr") renderEpisodes(); } });
   part("facts", "facts"); part("arr", "arr");
   if (tp.item?.kind === "movie") part("file", "file");
 }
@@ -119,6 +119,27 @@ async function removeTitle() {
     if (tp === t) location.hash = i.kind;
     toast(r.problems.length ? `Removed, but ${r.problems[0]}` : `“${name}” is gone${r.removed_from.length ? `, from ${r.removed_from.join(" and ")} too` : ""}`);
     await loadLibrary(); poll();
+  } catch (e) { toast(e.message); busy(false); }
+}
+// The same for episodes: one, or all of a show's damaged ones.
+const sonarrs = () => (tp.arr?.entries || []).filter(e => e.type === "sonarr" && e.same_folder);
+const epReplace = path => sonarrs().map(e => `<button class="tEpReplace" data-server="${esc(e.id)}" data-path="${esc(path)}" ${tp.replacing ? "disabled" : ""}>Replace…</button>`).join(" ");
+async function replaceEpisodes(server, paths) {
+  const t = tp, one = paths.length === 1;
+  const busy = on => { t.replacing = on; if (tp === t) { renderHero(); renderFiles(); for (const n in t.seasons) { const b = $(`#pEpisodes details[data-n="${n}"] .sbody`); if (b?.innerHTML) b.innerHTML = seasonTable(+n); } } };
+  busy(true);
+  try {
+    const c = await api("/api/title/replace-episodes/check", {method: "POST", body: {id: t.id, server, paths}});
+    if (tp !== t) return;
+    const n = c.files.length, list = c.files.slice(0, 8).map(f => `${f.path.split("/").pop()} (${fmtSize(f.size)}, ${f.empty}% empty)`).join("\n") + (n > 8 ? `\n…and ${n - 8} more` : "");
+    if (!confirm(`Replace ${n === 1 ? "this episode" : `these ${n} episodes`}?\n\n${list}\n\n${c.server} will ${c.recycle_bin ? `move ${n === 1 ? "the file" : "the files"} to its recycle bin (${c.recycle_bin})` : `delete ${n === 1 ? "the file" : "the files"} for good (it has no recycle bin)`}, then search for ${n === 1 ? "a new one" : "new ones"}. `
+      + (c.monitored ? "If it finds nothing now, it keeps looking" : "This show isn't monitored there, so if it finds nothing now, it won't keep looking") + `, and until then you won't have ${n === 1 ? "this episode" : "these episodes"}.`
+      + (c.skipped.length ? `\n\nLeft alone: ${c.skipped.slice(0, 3).map(([f, why]) => `${f}: ${why}`).join("\n")}${c.skipped.length > 3 ? `\n…and ${c.skipped.length - 3} more` : ""}` : ""))) { busy(false); return; }
+    const r = await api("/api/title/replace-episodes", {method: "POST", body: {id: t.id, server, paths: c.files.map(f => f.path)}});
+    toast(`${r.deleted} deleted` + (r.warning ? `, but ${r.warning}` : `. ${r.server} is looking for ${r.deleted === 1 ? "a new file" : "new files"}.`));
+    t.replacing = false; t.seasons = {}; t.files = null;
+    await loadLibrary(); poll();
+    if (tp === t) location.hash = "activity";
   } catch (e) { toast(e.message); busy(false); }
 }
 async function scanTitle() {
@@ -188,7 +209,7 @@ function renderHero() {
       It can't be repaired. ${owners.length ? `<div class="row-flex">${owners.map(e => `<button class="tReplace" data-server="${esc(e.id)}" ${tp.replacing ? "disabled" : ""}>${tp.replacing ? "Working…" : `Replace with ${esc(e.server)}…`}</button>`).join("")}
         <span>Deletes this file and searches for a new one. You'll be asked first.</span></div>` : tp.arr ? "Delete it and download it again." : ""}</div>` : ""}
     ${i.empty_episodes ? `<div class="alert">${i.empty_episodes} episode${i.empty_episodes === 1 ? " has" : "s have"} parts missing: the data was never written, so playback stops there. ${i.empty_episodes === 1 ? "It" : "They"} can't be repaired and need${i.empty_episodes === 1 ? "s" : ""} downloading again.
-      <div class="row-flex"><button id="tDamaged">Show ${i.empty_episodes === 1 ? "it" : "them"}</button></div></div>` : ""}`;
+      <div class="row-flex">${sonarrs().map(e => `<button class="tEpReplace" data-server="${esc(e.id)}" ${tp.replacing ? "disabled" : ""}>${tp.replacing ? "Working…" : `Replace ${i.empty_episodes === 1 ? "it" : `all ${i.empty_episodes}`} with ${esc(e.server)}…`}</button>`).join("")}<button id="tDamaged">Show ${i.empty_episodes === 1 ? "it" : "them"}</button></div></div>` : ""}`;
   if (i.empty_episodes) $("#tDamaged").onclick = () => goTitle(i.id, "files");
   $("#tScan").onclick = scanTitle;
   if (!music) $("#tRemove").onclick = removeTitle;
@@ -300,7 +321,7 @@ function seasonTable(n) {
     r.episodes.map(e => { const x = bad.get(e.path);
       return `<tr class="${e.path ? "" : "gone"}"><td>${e.episode}${e.episode_end ? "–" + e.episode_end : ""}</td>
       <td title="${esc(e.overview || "")}">${esc(e.title || (e.path ? "" : "Untitled"))}${e.path ? `<div class="sub">${esc(e.path.split("/").pop())}</div>` : ` <span class="b ${e.aired && e.monitored ? "part" : "info"}">${!e.aired ? "Not aired yet" : e.monitored ? "Missing" : "No file"}</span>`}
-        ${x ? `<span class="b part">${{short: "too short", long: "too long", unreadable: "can't be read"}[x.problem]}${x.actual ? ` · ${fmtT(x.actual)}` : ""}</span>` : ""}${tp.item.damaged?.[e.path] ? ` <span class="b no" title="Parts of this file were never written">${tp.item.damaged[e.path]}% empty</span>` : ""}</td>
+        ${x ? `<span class="b part">${{short: "too short", long: "too long", unreadable: "can't be read"}[x.problem]}${x.actual ? ` · ${fmtT(x.actual)}` : ""}</span>` : ""}${tp.item.damaged?.[e.path] ? ` <span class="b no" title="Parts of this file were never written">${tp.item.damaged[e.path]}% empty</span> ${epReplace(e.path)}` : ""}</td>
       <td class="sub">${fmtDate(e.date)}</td>${e.path ? `<td>${markText(e.intro, e.intro_pending)}</td><td>${markText(e.intro?.credits, e.intro_pending)}</td><td>${e.has_nfo ? "✓" : "–"}</td>` : "<td></td><td></td><td></td>"}</tr>`; }).join("") + `</tbody></table>`;
 }
 
@@ -331,8 +352,8 @@ function renderFiles() {
     h += `<div class="card2"><h3>Checks</h3>`;
     if (i.kind === "movie") h += i.empty ? `<p class="state-error">Empty parts: about ${i.empty}% of the file was never written.</p>`
       : `<p>Empty parts: ${i.empty === 0 ? "none found" : `<span class="sub">not checked yet (it runs after each library scan)</span>`}</p>`;
-    else if (i.empty_episodes) h += `<p class="state-error" style="margin-bottom:4px">Empty parts: ${i.empty_episodes} episode(s) have data that was never written:</p><div class="log">${
-      Object.entries(i.damaged).map(([p, n]) => `${esc(p.split("/").pop())}\n  about ${n}% empty`).join("\n")}</div>`;
+    else if (i.empty_episodes) h += `<p class="state-error" style="margin-bottom:4px">Empty parts: ${i.empty_episodes} episode(s) have data that was never written:</p><table class="dmg"><tbody>${
+      Object.entries(i.damaged).map(([p, n]) => `<tr><td>${esc(p.split("/").pop())}</td><td class="nowrap">${n}% empty</td><td>${epReplace(p)}</td></tr>`).join("")}</tbody></table>`;
     else h += `<p>Empty parts: none found${i.episodes_unchecked ? ` <span class="sub">(${i.episodes_unchecked} of ${i.episodes.length} files not checked yet)</span>` : ""}</p>`;
     const L = i.lengths, what = {short: "too short", long: "too long", unreadable: "can't be read"};
     if (!L.checked) h += `<p>Length: <span class="sub">${m?.tmdb_id ? "not checked yet (it runs after each library scan)" : "needs a TMDB match"}</span></p>`;
@@ -394,6 +415,10 @@ $("#pFiles").addEventListener("click", e => {
   const del = e.target.closest(".tDel");       // the click may land on the icon inside
   if (del) deleteFile(tp.files.files[+del.dataset.k]);
   else if (e.target.id === "tAllFiles") { tp.allFiles = true; renderFileList(); }
+});
+$("#titleView").addEventListener("click", e => {
+  const b = e.target.closest(".tEpReplace");
+  if (b) replaceEpisodes(b.dataset.server, b.dataset.path ? [b.dataset.path] : Object.keys(tp.item.damaged));
 });
 $("#titleView").addEventListener("click", async e => {
   if (!e.target.classList.contains("tWrite")) return;

@@ -388,6 +388,11 @@ def settle_replacements():
     done = []
     with lock:
         for old, w in list(store["replacing"].items()):
+            if w.get("kind") == "show":
+                if new_episode(w):
+                    del store["replacing"][old]
+                    done.append((f"show:{w['folder']}", w["name"], f"show:{w['folder']}"))
+                continue
             for i, x in index["items"].items():
                 if x["kind"] != "movie" or Path(x["file"]).parent.as_posix() != w["folder"]:
                     continue
@@ -408,6 +413,100 @@ def settle_replacements():
             wf.carry(old, i)
     if done:
         save_store()
+
+
+def episode_numbers(e) -> set:
+    return {(e["season"], n) for n in range(e["episode"], (e.get("episode_end") or e["episode"]) + 1)}
+
+
+def new_episode(w) -> bool:
+    """Is there a new file for this replaced episode? Not one that was already there beside the damaged one."""
+    show = index["items"].get(f"show:{w['folder']}")
+    for e in show["episodes"] if show else []:
+        if e["path"] in w["others"] or not episode_numbers(e) & {tuple(x) for x in w["episodes"]}:
+            continue
+        try:
+            st = (TV_DIR / e["path"]).stat()
+        except OSError:
+            continue                          # listed by a scan that began before it was deleted
+        if e["path"] != w["path"] or [st.st_size, int(st.st_mtime)] != w["stamp"]:
+            return True
+    return False
+
+
+def replaceable_episodes(item_id: str, server_id: str, paths: list):
+    """(show, server, is it monitored, files, skipped), all looked up anew. Each of files is damaged right now and is
+    exactly the file Sonarr has: {"episode", "percent", "id", "ids", "stat"}. skipped: [[file name, why not]]."""
+    it = get_item(item_id)
+    if it["kind"] != "show":
+        raise HTTPException(400, "Only shows have episodes")
+    found = next(((s, e) for s, e, same in arrs.entries("show", *arr_key(it)) if same and s["id"] == server_id), None)
+    if not found:
+        raise HTTPException(400, "That Sonarr doesn't have this show's folder")
+    try:
+        monitored, records = arr.episode_files(*found)
+    except arr.ArrError as e:
+        raise HTTPException(502, str(e))
+    server, episodes = found[0], {e["path"]: e for e in it["episodes"]}
+    files, skipped = [], []
+    for path in dict.fromkeys(paths):
+        name, why = Path(path).name, None
+        if path not in episodes:
+            skipped.append([name, "it isn't in this show's folder any more"])
+            continue
+        f = TV_DIR / path
+        pct = holes.percent(empties.get(f, fresh=True)[0])
+        try:
+            st = f.stat()
+        except OSError:
+            pct = None
+        hit = []
+        if pct is None:
+            why = "it can't be read right now"
+        elif not pct:
+            why = "it has no empty parts any more"
+        else:
+            hit = [(r, ids) for r, ids in records.get(name.lower(), []) if r.get("size") == st.st_size
+                   and arr.tail(r.get("relativePath"), 9) == path[len(it["file"]) + 1:].lower()]
+            if len(hit) != 1 or not hit[0][1]:
+                why = f"{server['name']} doesn't know this file. Use Refresh & Scan there first"
+        if why:
+            skipped.append([name, why])
+        else:
+            files.append({"episode": episodes[path], "percent": pct, "id": hit[0][0]["id"], "ids": hit[0][1], "stat": st})
+    empties.save()
+    if not files:
+        raise HTTPException(409, f"Nothing was deleted. {skipped[0][0]}: {skipped[0][1]}" if skipped else "No episodes were given")
+    return it, found, monitored, files, skipped
+
+
+def replace_show_files(item_id: str, server_id: str, paths: list) -> dict:
+    with replace_lock:
+        it, (server, entry), _, files, skipped = replaceable_episodes(item_id, server_id, paths)
+        done, problem = arr.replace_episodes(server, [(f["id"], f["ids"]) for f in files])
+        if not done:
+            raise HTTPException(502, f"Nothing was deleted: {problem}")
+        with lock:
+            for f in files[:done]:
+                e = f["episode"]
+                mine = episode_numbers(e)
+                code = f"S{e['season']:02d}E{e['episode']:02d}" + (f"-E{e['episode_end']:02d}" if e.get("episode_end") else "")
+                store["replacing"][f"{it['id']}#{e['path']}"] = {
+                    "kind": "show", "name": f"{it['name']} {code}", "folder": it["file"], "path": e["path"], "episodes": sorted(mine),
+                    "others": [x["path"] for x in it["episodes"] if x["path"] != e["path"] and episode_numbers(x) & mine],
+                    "server": server["name"], "url": arr.page_url(server, entry), "t": time.time(), "stamp": [f["stat"].st_size, int(f["stat"].st_mtime)],
+                    "warning": f"The search didn't start{problem[len(START):]}" if problem and problem.startswith(START) else None}
+        save_store()
+        note(f"{it['name']}: {done} damaged episode file(s) deleted by {server['name']}, "
+             + (f"but {problem}" if problem else "which is now looking for new ones"), it["id"])
+    try:
+        sync_folder("show", it["file"])
+    except HTTPException:
+        pass
+    return {"deleted": done, "warning": problem, "skipped": skipped, "server": server["name"]}
+
+
+START = "the search didn't start"             # how arr.replace_episodes says that the files are gone all the same
 
 
 def replaceable(item_id: str, server_id: str):
@@ -1312,6 +1411,8 @@ def forget_titles(items: list):
             for e in x.get("episodes") or []:
                 if intros:
                     intros.results.pop(e["path"], None)
+            for k in [k for k in store["replacing"] if k.startswith(x["id"] + "#")]:
+                del store["replacing"][k]
     if intros and items[0]["kind"] == "show":
         intros._save()
     save_index()
@@ -1509,6 +1610,29 @@ def replace_check(body: Replace):
 @app.post("/api/title/replace")
 def replace_title(body: Replace):
     return replace_movie(body.id, body.server)
+
+
+class ReplaceEpisodes(BaseModel):
+    id: str
+    server: str           # the id of the Sonarr to do it
+    paths: list[str]
+
+
+@app.post("/api/title/replace-episodes/check")
+def replace_episodes_check(body: ReplaceEpisodes):
+    """What replacing these episodes would do, for the question before it."""
+    _, (server, _), monitored, files, skipped = replaceable_episodes(body.id, body.server, body.paths)
+    try:
+        bin_ = arr.recycle_bin(server)
+    except arr.ArrError as e:
+        raise HTTPException(502, str(e))
+    return {"files": [{"path": f["episode"]["path"], "size": f["stat"].st_size, "empty": f["percent"]} for f in files], "skipped": skipped,
+            "server": server["name"], "monitored": monitored, "recycle_bin": bin_}
+
+
+@app.post("/api/title/replace-episodes")
+def replace_episodes(body: ReplaceEpisodes):
+    return replace_show_files(body.id, body.server, body.paths)
 
 
 class Forget(BaseModel):

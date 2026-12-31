@@ -66,7 +66,7 @@ and serves those markers to other apps.
   downloads there and links to its entry, and the lists can show what isn't in
   them. Entries are matched by folder, then by TMDB, IMDb or TVDB id; the
   servers may see the media under other paths. Curator only reads from them,
-  with one exception: "Replace" on a damaged movie's page has Radarr delete the
+  with two exceptions: "Replace" on a damaged movie or episode has Radarr or Sonarr delete the
   file (after checking it again and asking you) and search for a new one. The
   Activity tab lists the movies still waiting for theirs.
   "Remove…" on a movie's or show's page does away with it altogether, after

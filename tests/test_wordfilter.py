@@ -247,6 +247,31 @@ def test_never():
         pass
 
 
+def test_publish_many():
+    """Several at once: what is ready is published, and no filter file is taken away without being asked."""
+    f = wf.filter_file(ITEM)
+    words = [{"kind": "word", "index": n, "on": True} for n in range(len(wf.state(ITEM["id"])["hits"]))]
+    wf.set_mutes(ITEM["id"], words)
+    new = {**ITEM, "id": "movie:movies/None (2000)/None.mkv", "file": "movies/None (2000)/None.mkv", "name": "None"}
+    r = wf.publish_many([ITEM, new])
+    assert r["published"] == 1 and r["mutes"] and r["nothing"] == 1 and not r["failed"], r
+    assert wf.rows([ITEM])[0]["state"] == "published"
+    others = [{"kind": "other", "key": o["key"], "on": False} for o in wf.state(ITEM["id"])["other"]]
+    skips = [x["on"] for x in wf.state(ITEM["id"])["skips"]]
+    for x in wf.state(ITEM["id"])["skips"]:
+        x["on"] = False
+    wf.set_mutes(ITEM["id"], [{**w, "on": False} for w in words] + others)
+    before = f.read_text()
+    assert wf.publish_many([ITEM])["nothing"] == 1 and f.read_text() == before
+    for x, on in zip(wf.state(ITEM["id"])["skips"], skips):
+        x["on"] = on
+    wf.set_mutes(ITEM["id"], words)
+    wf.queued[ITEM["id"]] = "process"
+    assert "being worked on" in wf.publish_many([ITEM])["failed"][0]
+    wf.queued.clear()
+    wf.publish(ITEM)
+
+
 def test_auto():
     """New movies: found once there are subtitles, published only when asked to and never over a filter."""
     d = MOVIES / "movies" / "New (2021)"

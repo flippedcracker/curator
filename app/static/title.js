@@ -54,7 +54,7 @@ async function openItem(id, fresh = false) {
   catch (e) { if (tp?.id === id) $("#tHero").innerHTML = `<p class="state-error" style="padding:20px">${esc(e.message)}</p>`; return; }
   if (fresh) {  // the re-read may have changed this row's badges
     const at = lib.items.findIndex(x => x.id === id);
-    if (at >= 0) lib.items[at] = {...lib.items[at], has: i.has, missing: i.missing, broken_count: i.broken_count, empty: i.empty};
+    if (at >= 0) lib.items[at] = {...lib.items[at], has: i.has, missing: i.missing, broken_count: i.broken_count, empty: i.empty, empty_episodes: i.empty_episodes};
   }
   if (tp?.id !== id) return;
   tp.item = i;
@@ -146,7 +146,7 @@ function renderTitle() {
   if (!$("#pMatch").contains(document.activeElement) && !$("#sres")?.children.length) renderMatch();
 }
 function tabMark(i, s) {
-  if (s === "files" && (i.empty || i.length_issues || i.broken_count)) return ` <span class="dot no" title="Something is wrong with a file"></span>`;
+  if (s === "files" && (i.empty || i.empty_episodes || i.length_issues || i.broken_count)) return ` <span class="dot no" title="Something is wrong with a file"></span>`;
   if (s === "match" && !i.match?.ref) return ` <span class="dot part" title="Not matched yet"></span>`;
   if (s === "art" && i.missing.some(m => /poster|fanart|logo|cover/.test(m))) return ` <span class="dot part" title="Some artwork is missing"></span>`;
   return "";
@@ -186,7 +186,10 @@ function renderHero() {
     </div>
     ${i.empty ? `<div class="alert">About ${i.empty}% of this movie file is empty: the data was never written, so playback stops and skipping hangs.
       It can't be repaired. ${owners.length ? `<div class="row-flex">${owners.map(e => `<button class="tReplace" data-server="${esc(e.id)}" ${tp.replacing ? "disabled" : ""}>${tp.replacing ? "Working…" : `Replace with ${esc(e.server)}…`}</button>`).join("")}
-        <span>Deletes this file and searches for a new one. You'll be asked first.</span></div>` : tp.arr ? "Delete it and download it again." : ""}</div>` : ""}`;
+        <span>Deletes this file and searches for a new one. You'll be asked first.</span></div>` : tp.arr ? "Delete it and download it again." : ""}</div>` : ""}
+    ${i.empty_episodes ? `<div class="alert">${i.empty_episodes} episode${i.empty_episodes === 1 ? " has" : "s have"} parts missing: the data was never written, so playback stops there. ${i.empty_episodes === 1 ? "It" : "They"} can't be repaired and need${i.empty_episodes === 1 ? "s" : ""} downloading again.
+      <div class="row-flex"><button id="tDamaged">Show ${i.empty_episodes === 1 ? "it" : "them"}</button></div></div>` : ""}`;
+  if (i.empty_episodes) $("#tDamaged").onclick = () => goTitle(i.id, "files");
   $("#tScan").onclick = scanTitle;
   if (!music) $("#tRemove").onclick = removeTitle;
   $("#tHero").querySelectorAll(".tReplace").forEach(b => b.onclick = () => replaceTitle(b.dataset.server));
@@ -297,7 +300,7 @@ function seasonTable(n) {
     r.episodes.map(e => { const x = bad.get(e.path);
       return `<tr class="${e.path ? "" : "gone"}"><td>${e.episode}${e.episode_end ? "–" + e.episode_end : ""}</td>
       <td title="${esc(e.overview || "")}">${esc(e.title || (e.path ? "" : "Untitled"))}${e.path ? `<div class="sub">${esc(e.path.split("/").pop())}</div>` : ` <span class="b ${e.aired && e.monitored ? "part" : "info"}">${!e.aired ? "Not aired yet" : e.monitored ? "Missing" : "No file"}</span>`}
-        ${x ? `<span class="b part">${{short: "too short", long: "too long", unreadable: "can't be read"}[x.problem]}${x.actual ? ` · ${fmtT(x.actual)}` : ""}</span>` : ""}</td>
+        ${x ? `<span class="b part">${{short: "too short", long: "too long", unreadable: "can't be read"}[x.problem]}${x.actual ? ` · ${fmtT(x.actual)}` : ""}</span>` : ""}${tp.item.damaged?.[e.path] ? ` <span class="b no" title="Parts of this file were never written">${tp.item.damaged[e.path]}% empty</span>` : ""}</td>
       <td class="sub">${fmtDate(e.date)}</td>${e.path ? `<td>${markText(e.intro, e.intro_pending)}</td><td>${markText(e.intro?.credits, e.intro_pending)}</td><td>${e.has_nfo ? "✓" : "–"}</td>` : "<td></td><td></td><td></td>"}</tr>`; }).join("") + `</tbody></table>`;
 }
 
@@ -328,6 +331,9 @@ function renderFiles() {
     h += `<div class="card2"><h3>Checks</h3>`;
     if (i.kind === "movie") h += i.empty ? `<p class="state-error">Empty parts: about ${i.empty}% of the file was never written.</p>`
       : `<p>Empty parts: ${i.empty === 0 ? "none found" : `<span class="sub">not checked yet (it runs after each library scan)</span>`}</p>`;
+    else if (i.empty_episodes) h += `<p class="state-error" style="margin-bottom:4px">Empty parts: ${i.empty_episodes} episode(s) have data that was never written:</p><div class="log">${
+      Object.entries(i.damaged).map(([p, n]) => `${esc(p.split("/").pop())}\n  about ${n}% empty`).join("\n")}</div>`;
+    else h += `<p>Empty parts: none found${i.episodes_unchecked ? ` <span class="sub">(${i.episodes_unchecked} of ${i.episodes.length} files not checked yet)</span>` : ""}</p>`;
     const L = i.lengths, what = {short: "too short", long: "too long", unreadable: "can't be read"};
     if (!L.checked) h += `<p>Length: <span class="sub">${m?.tmdb_id ? "not checked yet (it runs after each library scan)" : "needs a TMDB match"}</span></p>`;
     else if (!L.issues.length) h += `<p>Length: ${i.kind === "movie" ? "about what TMDB says" : "every file is about as long as TMDB says"}</p>`;
@@ -444,7 +450,7 @@ const refreshTitle = id => { if (tp?.id === id) openItem(id); };
 // ------------------------------------------------------------ addresses
 // #movie, #show, #settings…: a tab. #title/<id>/<section>: one title. Back, reload and bookmarks all work.
 let shownHash = null;
-const TABS = ["movie", "show", "artist", "wf", "activity", "settings"], listScroll = {};
+const TABS = ["movie", "show", "artist", "wf", "cleanup", "activity", "settings"], listScroll = {};
 function route() {
   const h = location.hash || "#movie";
   if (h === shownHash) return;

@@ -660,13 +660,13 @@ def test_empty_files():
         f.write_bytes(noise[:size // 2] + bytes(size // 2))
         os.utime(f, (old, old))
         assert main.view(it)["empty"] is None
-        assert main.check_all_empty() is True
+        assert main.check_all_empty("movie") is True
         assert 45 <= main.view(it)["empty"] <= 55
         assert any("of the file is empty" in a["msg"] for a in main.activity)
         check = main.empties.check
         main.empties.check = lambda p: main.stop_all()
         try:
-            assert main.check_all_empty() is False and not main.empty_state["running"]
+            assert main.check_all_empty("movie") is False and not main.empty_state["running"]
         finally:
             main.empties.check = check
     finally:
@@ -1056,6 +1056,117 @@ def test_replace():
         main.store["settings"]["arrs"] = []
 
 
+def test_empty_episodes():
+    """Episodes with missing parts are found, counted on the show, and forgotten once replaced."""
+    if not main.index["items"]:
+        test_end_to_end()
+    show = "show:shows-horror/Chucky"
+    e = main.TV_DIR / "shows-horror/Chucky/Season 01/Chucky - S01E19 - x.mkv"
+    e.write_bytes(bytes(12 << 20))
+    os.utime(e, (1_600_000_000, 1_600_000_000))
+    main.sync_folder("show", "shows-horror/Chucky")
+    rel = "shows-horror/Chucky/Season 01/Chucky - S01E19 - x.mkv"
+    try:
+        v = main.view(main.get_item(show), full=True)
+        assert v["episodes_unchecked"], ([(x["path"], main.empties.known(main.TV_DIR / x["path"])) for x in v["episodes"]], main.empties.data.get(str(e)))
+        assert main.check_all_empty("show") is True
+        main.empties._flagged = (0, [])
+        v = main.view(main.get_item(show), full=True)
+        assert v["empty_episodes"] == 1 and v["damaged"] == {rel: 100} and v["empty"] is None, v["damaged"]
+        assert "1 episode(s)" in main.activity[0]["msg"]
+        e.write_bytes(os.urandom(12 << 20))
+        main.check_title(show)
+        main.empties._flagged = (0, [])
+        assert main.view(main.get_item(show))["empty_episodes"] == 0
+    finally:
+        e.unlink()
+        main.sync_folder("show", "shows-horror/Chucky")
+
+
+def test_cleanup():
+    """Leftovers are listed by strict rules, and only what is listed and unchanged is ever deleted."""
+    import tempfile as tf
+    from fastapi import HTTPException
+    from app import cleanup
+    k = cleanup.classify
+    assert k("show", "shows/Chuck/Season 03/Chuck.Versus.the.Nacho.Sampler.mkv") is None
+    assert k("movie", "movies/A (2000)/readme.txt") == "extra" and k("movie", "movies/notes.txt") is None and k("artist", "A/B/lyrics.txt") is None
+    assert k("movie", "movies/A (2000)/._A.mkv") == k("artist", "A/.DS_Store") == "system" and k("movie", "movies/A (2000)/A.nfo") is None
+
+    root, tv = Path(tf.mkdtemp()), Path(tf.mkdtemp())
+    old = 1_600_000_000
+
+    def put(rel, data=b"x", base=root):
+        f = base / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+        os.utime(f, (old, old))
+        return f
+    keep = [put("movies/A (2000)/A.mkv"), put("movies/A (2000)/A.nfo"), put("movies/A (2000)/poster.jpg"), put("movies/notes.txt"),
+            put("movies/B (2001)/B.nfo-orig"), put("movies/B (2001)/B.mkv"),                  # the only .nfo there is
+            put("movies/Disc (2002)/Disc.iso"), put("movies/Disc (2002)/poster.jpg"),         # not a video Curator knows, but something
+            put("movies/Wanted (2030)/poster.jpg"), put("movies/Collection/poster.jpg"), put("filters/A.txt")]
+    fake = put("movies/A (2000)/._mine", b"my own notes")
+    gone = {"system": [put("movies/A (2000)/._A.mkv", cleanup.APPLE + b"x"), put("movies/.DS_Store")], "nfo": [put("movies/A (2000)/A.nfo-orig")],
+            "extra": [put("movies/A (2000)/Downloaded from X.txt")]}
+    put("movies/Gone (1999)/poster.jpg")
+    put("movies/Gone (1999)/Subs/en.srt")
+    (root / "movies/Bare (1998)").mkdir()
+    (root / "movies/New (2031)").mkdir()
+    for n in ("Gone (1999)", "Bare (1998)", "Wanted (2030)"):
+        os.utime(root / "movies" / n, (old, old))
+    outside = put("precious.srt", base=tv)
+    (root / "movies/Linked (1997)").symlink_to(tv)
+    put("movies/A (2000)/new.mkv.part")                                       # ctime is now: may still be downloading
+    c = cleanup.Cleanup(lambda: {"movie": root}, lambda: [root / "filters"], lambda kind: {"wanted (2030)"}, lambda m: None)
+    c._look()
+    names = lambda cat: sorted(p for _, p in c.found[cat])
+    assert names("husk") == ["movies/Bare (1998)", "movies/Gone (1999)"], names("husk")     # not the wanted, the new or the linked one
+    assert names("system") == ["movies/.DS_Store", "movies/A (2000)/._A.mkv", "movies/A (2000)/._mine"]
+    assert names("nfo") == ["movies/A (2000)/A.nfo-orig"] and names("extra") == ["movies/A (2000)/Downloaded from X.txt"] and not names("partial")
+    drop = lambda cat: c._delete(cat, dict(c.found[cat]))
+    gone["extra"][0].write_text("changed meanwhile")
+    drop("extra")
+    assert gone["extra"].pop().exists()
+    put("movies/Bare (1998)/Bare.mkv")                                        # its video came after all
+    for cat in ("system", "nfo", "husk"):
+        drop(cat)
+    assert not any(f.exists() for fs in gone.values() for f in fs) and not (root / "movies/Gone (1999)").exists()
+    assert all(f.exists() for f in keep) and fake.read_bytes() == b"my own notes" and outside.exists() and (root / "movies/Bare (1998)/Bare.mkv").exists()
+    c.found["extra"][("movie", "../" + tv.name + "/precious.srt")] = [1, old, 1]
+    c.found["husk"][("movie", "movies/A (2000)")] = [1, int((root / "movies/A (2000)").stat().st_mtime), 9]
+    drop("extra")
+    drop("husk")
+    assert outside.exists() and keep[0].exists()
+    c.wanted = lambda kind: None                                              # Radarr's list can't be read
+    put("movies/Gone (1999)/poster.jpg")
+    os.utime(root / "movies/Gone (1999)", (old, old))
+    c._look()
+    assert not c.found["husk"] and c.unsure == ["movie"]
+
+    mv = lambda f: {"id": "movie:" + f, "kind": "movie", "name": Path(f).stem, "file": f}
+    ep = lambda s, e, p, e2=None: {"season": s, "episode": e, "episode_end": e2, "path": "shows/S/" + p}
+    items = [mv("movies/Q (2021)/Q 2160p.mkv"), mv("movies/Q (2021)/Q Remux.mkv"), mv("movies/F (1982)/F-part1.mkv"), mv("movies/F (1982)/F-part2.mkv"),
+             mv("movies/M (1999)/M.mkv"), mv("movies-uhd/M (1999)/M.mkv"), mv("Mickey/One.mkv"), mv("Mickey/Two.mkv"),
+             {"id": "show:shows/S", "kind": "show", "name": "S", "file": "shows/S", "episodes": [
+                 ep(1, 1, "a.mkv"), ep(1, 1, "b.mkv"), ep(1, 2, "c.mkv", 3), ep(1, 3, "d.mkv"), ep(1, 4, "e-part1.mkv"), ep(1, 4, "e-part2.mkv"), ep(1, 5, "f.mkv")]}]
+    g = cleanup.copies(items, lambda x: "9" if "/M (" in x["file"] else None)
+    assert [(x["name"], x["where"], len(x["files"])) for x in g] == [("M", "2 folders", 2), ("Q (2021)", "one folder", 2), ("S", "S01E01", 2), ("S", "S01E03", 2)], g
+    assert g[2]["files"][0] == ("show:shows/S", "a.mkv", "shows/S/a.mkv")
+
+    if not main.index["items"]:
+        test_end_to_end()
+    assert "copies" in main.get_cleanup()
+    main.tidy.found["extra"] = {("movie", "x/y/z.txt"): [1, 1, 1]}
+    for body, code in (({"category": "nope", "count": 1}, 400), ({"category": "extra", "count": 2}, 409), ({"category": "extra", "count": 1, "items": [["movie", "etc/passwd"]]}, 409)):
+        try:
+            main.cleanup_delete(main.CleanupDelete(**body))
+            raise AssertionError("took it")
+        except HTTPException as e:
+            assert e.status_code == code
+    main.tidy.found["extra"] = {}
+
+
 def test_remove():
     """Removing a title takes its folder, its Radarr entry and its downloads, and never anything of another title."""
     import shutil
@@ -1308,6 +1419,8 @@ if __name__ == "__main__":
     test_auto_filter()
     test_replace()
     test_title_files()
+    test_empty_episodes()
+    test_cleanup()
     test_remove()
     test_auto_fill()
     test_episode_titles()

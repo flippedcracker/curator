@@ -95,6 +95,21 @@ and serves those markers to other apps.
 Posters and logos come in the metadata language first, then English. Fanart
 comes textless first.
 
+## Cleanup
+
+The Cleanup tab lists videos there are several of (two files in one movie's
+folder, a movie in two folders, two files for one episode), and, after "Look for
+leftovers", what nothing uses any more: files macOS and Windows leave behind,
+old `.nfo-orig` copies, folders without a video, unfinished downloads, and the
+text files and links that come with downloads. Nothing is deleted without
+asking. Each file is checked again right before: unchanged since it was listed,
+and still what the list says. Folders Radarr or Sonarr have a title for are
+never listed, as they may be waiting for a download.
+
+Videos with missing parts (files that were never completely written) are looked
+for in movies and episodes after each scan. Results are kept, so only new and
+changed files are read; the first look at a large TV library takes hours.
+
 ## Music
 
 The Music tab lists one row per artist folder in the music library (Lidarr's
@@ -169,6 +184,8 @@ Settings → Playback → Content Filtering → list source to
   a library scan finds one. Without subtitles, Curator asks Bazarr and waits up
   to 3 days. Settings chooses whether the filter is also published (never over
   a filter file that is already there), or switches this off.
+- **Publishing several.** Selected movies that are ready can be published at once
+  from the Content filter tab.
 - **Publishing** writes the `.mcf` with the mutes that are on. Scene skips are
   kept as they are. When something else (the skill) rewrites the file, its
   mutes are read in again, keeping the switches of those at the same times.

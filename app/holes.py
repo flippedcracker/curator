@@ -76,6 +76,15 @@ class EmptyShares(Durations):
             return
         self.get(f)
 
+    def flagged(self) -> list:
+        """Every file on record with parts missing. Kept for a moment: a list of titles asks for each of them."""
+        t, out = getattr(self, "_flagged", (0, []))
+        if time.time() - t > 2:
+            with self.lock:
+                out = [p for p, v in self.data.items() if v[2] is not None and v[2] >= FLAG]
+            self._flagged = (time.time(), out)
+        return out
+
     def known(self, f: Path):
         """The last result without touching the disk; None when there is none yet."""
         with self.lock:

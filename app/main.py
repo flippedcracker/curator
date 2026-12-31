@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-from . import arr, auth, holes, info, library, music, runtime, wordfilter, writer
+from . import arr, auth, cleanup, holes, info, library, music, runtime, wordfilter, writer
 from .music import MusicError
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
@@ -84,7 +84,7 @@ durations = runtime.Durations(CACHE_DIR / "durations.json")
 LENGTHS_FILE = CACHE_DIR / "lengths.json"
 lengths = {}                                                  # item id -> {"checked_at", "issues": [...]}
 length_state = {"running": False, "done": 0, "total": 0, "stop": False}
-empties = holes.EmptyShares(CACHE_DIR / "empty.json")         # movie file -> how much of it is only zeros
+empties = holes.EmptyShares(CACHE_DIR / "empty.json")         # video file -> how much of it is only zeros
 arrs = arr.Arrs(CACHE_DIR / "arr.json", lambda: store["settings"].get("arrs") or [])
 file_info = info.FileInfo(CACHE_DIR / "fileinfo.json")        # movie file -> its tracks
 empty_state = {"running": False, "done": 0, "total": 0, "stop": False}
@@ -198,8 +198,10 @@ def auto_filter(movies: list):
 # ------------------------------------------------------------------ empty-file check
 def check_files():
     """After a scan. One check after the other, so they don't compete for the disks."""
-    if check_all_empty():
+    if check_all_empty("movie"):
         check_all_lengths()
+        if not length_state["stop"]:
+            check_all_empty("show")           # last: the first time, it takes hours
 
 
 def empty_percent(it):
@@ -207,27 +209,41 @@ def empty_percent(it):
     return holes.percent(empties.known(MOVIES_DIR / it["file"])) if it["kind"] == "movie" else None
 
 
-def check_all_empty() -> bool:
-    """Look for movies whose file is partly or mostly zeros. False when stopped or already running."""
+def damaged_episodes(it) -> dict:
+    """{episode path: percent empty} for a show's damaged episodes."""
+    top = f"{TV_DIR / it['file']}/"
+    bad = [p for p in empties.flagged() if p.startswith(top)]
+    if not bad:
+        return {}
+    now = {str(TV_DIR / e["path"]): e["path"] for e in it["episodes"]}     # not the ones deleted since
+    return {now[p]: holes.percent(empties.known(Path(p))) for p in bad if p in now}
+
+
+def check_all_empty(kind: str) -> bool:
+    """Look for movies or episodes whose file is partly or mostly zeros. False when stopped or already running."""
+    what = {"movie": "movies", "show": "episodes"}[kind]
     with lock:
         if empty_state["running"]:
             return False
-        items = [it for it in index["items"].values() if it["kind"] == "movie"]
-        empty_state.update(running=True, done=0, total=len(items), stop=False)
+        shows = [it for it in index["items"].values() if it["kind"] == kind]
+        files = ([(it, MOVIES_DIR / it["file"], it["name"]) for it in shows] if kind == "movie" else
+                 [(it, TV_DIR / e["path"], f"{it['name']} {Path(e['path']).name}") for it in shows for e in it["episodes"]])
+        empty_state.update(running=True, done=0, total=len(files), stop=False)
     try:
-        for n, it in enumerate(items):
+        flagged = 0
+        for n, (it, f, name) in enumerate(files):
             if empty_state["stop"]:
-                note(f"Empty-file check stopped after {n} of {len(items)} movies")
+                note(f"Empty-file check stopped after {n} of {len(files)} {what}")
                 return False
-            before = empty_percent(it)
-            empties.check(MOVIES_DIR / it["file"])
-            now = empty_percent(it)
+            before = holes.percent(empties.known(f))
+            empties.check(f)
+            now = holes.percent(empties.known(f)) if f.exists() else 0
+            flagged += bool(now)
             if now and now != before:
-                note(f"{it['name']}: about {now}% of the file is empty; it needs downloading again", it["id"])
+                note(f"{name}: about {now}% of the file is empty; it needs downloading again", it["id"])
             empty_state["done"] = n + 1
-        flagged = sum(bool(empty_percent(it)) for it in items)
         if flagged:
-            note(f"Empty-file check: {flagged} movie(s) have a file with parts missing")
+            note(f"Empty-file check: {flagged} {'movie(s) have a file' if kind == 'movie' else 'episode(s) have a file'} with parts missing")
     except Exception:
         log.exception("Empty-file check failed")
     finally:
@@ -481,6 +497,10 @@ def check_title(item_id: str):
         file_info.save()
         if wf:
             wf.sources(it, fresh=True)
+    if it["kind"] == "show":
+        for e in it["episodes"]:
+            empties.get(TV_DIR / e["path"])   # at once for files that didn't change
+        empties.save()
     check_length(it)
     save_lengths()
     if arrs.connected(it["kind"]) and not arrs.entries(it["kind"], *arr_key(it)):
@@ -550,8 +570,10 @@ def scan_due() -> float | None:
                 check_title(i)
                 it = get_item(i)
                 pct = empty_percent(it)
+                bad = len(damaged_episodes(it)) if kind == "show" else 0
                 note(f"{it['name']}: scanned after a change in {'Radarr' if kind == 'movie' else 'Sonarr'}"
-                     + (f". About {pct}% of the file is empty; it needs downloading again" if pct else ""), i)
+                     + (f". About {pct}% of the file is empty; it needs downloading again" if pct else "")
+                     + (f". {bad} episode(s) have parts missing" if bad else ""), i)
                 if setting("auto_write"):
                     auto_fill([it])
                 if kind == "movie" and (kind, rel) in imported:
@@ -605,9 +627,13 @@ def view(it, full=False):
         v["queued"] = "working"
     if it["kind"] == "show":
         v["seasons"] = it["seasons"]
+        bad = damaged_episodes(it)
+        v["empty_episodes"] = len(bad)
         v["episode_count"] = len(it["episodes"])
         if full:
             res = intros.results if intros else {}
+            v["damaged"] = bad
+            v["episodes_unchecked"] = sum(empties.known(TV_DIR / e["path"]) is None for e in it["episodes"])
             v["episodes"] = [{**e, "intro": res.get(e["path"]), "intro_pending": bool(intros and intros.is_pending(e["path"]))}
                              for e in it["episodes"]]
             v["intro_count"] = sum(1 for e in it["episodes"] if (res.get(e["path"]) or {}).get("start") is not None)
@@ -998,7 +1024,7 @@ def page():
 
 @app.get("/{name}.js", include_in_schema=False)
 def script(name: str):
-    if name not in ("title", "wordfilter"):
+    if name not in ("title", "wordfilter", "cleanup"):
         raise HTTPException(404)
     return FileResponse(STATIC / f"{name}.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
@@ -1213,7 +1239,7 @@ def get_title_files(id: str):
 
 
 # ------------------------------------------------------------------ removing a title altogether
-PART = re.compile(r"[\s._-]*\b(?:part|pt|cd|disc|disk)[\s._-]*\d{1,2}$", re.I)
+PART = cleanup.PART
 
 
 def one_movie(items: list) -> bool:
@@ -1375,6 +1401,67 @@ def remove(body: RemoveTitle):
     return remove_title(body.id, body.count, body.size, body.others, body.exclude)
 
 
+# ------------------------------------------------------------------ cleanup
+def wanted_folders(kind: str):
+    """Folder names Radarr or Sonarr have a title for (it may be waiting for its video), None when a list is missing."""
+    servers = [v for v in arrs.view() if v["type"] == {"movie": "radarr", "show": "sonarr"}[kind]]
+    if any(v["count"] is None or v["error"] for v in servers):
+        return None
+    ids = {v["id"] for v in servers}
+    return {arr.tail(e.get("path"), 1) for sid in ids for e in arrs.state[sid]["entries"]}
+
+
+tidy = cleanup.Cleanup(lambda: {k: d for k, d in (("movie", MOVIES_DIR), ("show", TV_DIR), ("artist", MUSIC_DIR)) if d.is_dir()},
+                       lambda: [wf.filters_dir] if wf else [], wanted_folders, note)
+
+
+@app.get("/api/cleanup")
+def get_cleanup():
+    """The leftovers found, and videos there are several of (straight from the library list)."""
+    with lock:
+        items = [x for x in index["items"].values() if x["kind"] != "artist"]
+    groups = []
+    for g in cleanup.copies(items, lambda x: known_ids(x).get("tmdb")):
+        root, files = library_root(g["kind"]), []
+        for i, path, rel in g["files"]:
+            try:
+                st = (root / rel).stat()
+            except OSError:
+                continue
+            files.append({"id": i, "path": path, "file": rel, "size": st.st_size, "modified": int(st.st_mtime),
+                          "empty": holes.percent(empties.known(root / rel))})
+        if len(files) > 1:
+            groups.append({**g, "files": files})
+    return {**tidy.view(), "copies": groups}
+
+
+@app.post("/api/cleanup/look")
+def cleanup_look():
+    if index["scanning"]:
+        raise HTTPException(409, "The library is being scanned. Try again when that's done")
+    return {"started": tidy.look()}
+
+
+class CleanupDelete(BaseModel):
+    category: str
+    count: int                    # how many the question said
+    items: list[list[str]] | None = None      # [[kind, path]]; None: the whole list
+
+
+@app.post("/api/cleanup/delete")
+def cleanup_delete(body: CleanupDelete):
+    if body.category not in cleanup.CATEGORIES:
+        raise HTTPException(400, "No such list")
+    keys = None if body.items is None else {tuple(x) for x in body.items}
+    listed = tidy.found[body.category]
+    n = len(listed) if keys is None else sum(k in listed for k in keys)
+    if not n or n != body.count:
+        raise HTTPException(409, "The list changed since you were asked, so nothing was deleted. Look again")
+    if tidy.delete(body.category, keys) is None:
+        raise HTTPException(409, "Cleanup is busy. Try again in a moment")
+    return {"deleting": n}
+
+
 class DeleteFile(BaseModel):
     id: str
     path: str             # as listed, with the size and date it was listed with
@@ -1531,7 +1618,7 @@ def jobs_status():
         return {"queued": len(job_state["queued"]), "current": cur[1] if cur else None,
                 "current_action": cur[0] if cur else None, "done": job_state["done"],
                 "intro_pending": len(intros.pending) if intros else 0,
-                "lengths": dict(length_state), "empty": dict(empty_state), "wf": wf.status() if wf else None,
+                "lengths": dict(length_state), "empty": dict(empty_state), "wf": wf.status() if wf else None, "cleanup": dict(tidy.state),
                 "replacing": sorted(({"id": i, **{k: w.get(k) for k in ("name", "server", "url", "t", "warning")}} for i, w in store["replacing"].items()), key=lambda w: -w["t"]),
                 "scanning": index["scanning"], "activity": list(activity)[:60]}
 
@@ -1553,6 +1640,9 @@ def stop_all():
         if empty_state["running"]:
             empty_state["stop"] = True
     parts = []
+    if tidy.state["running"]:
+        tidy.state["stop"] = True
+        parts.append("cleanup stopping")
     if empty_state["running"]:
         parts.append("empty-file check stopping")
     if dropped:
@@ -2079,6 +2169,14 @@ class WfHit(BaseModel):
 def wf_hit(body: WfHit):
     wf_movie(body.id)
     return wf_call(wf.set_hit, body.id, body.index, body.mute, body.start, body.end)
+
+
+@app.post("/api/wf/publish-many")
+def wf_publish_many(body: WfIds):
+    with lock:
+        movies = [it for i in body.ids if (it := index["items"].get(i)) and it["kind"] == "movie"]
+    r = wf.publish_many(movies)
+    return {**r, "failed": r["failed"][:20], "failures": len(r["failed"])}
 
 
 class WfPublish(BaseModel):

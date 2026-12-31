@@ -1403,6 +1403,24 @@ class WordFilter:
                   if cues else f"Word filter: {it['name']}: every mute and skip is off, so filters/{f.name} was removed", item_id)
         return {"file": f.name if cues else None, "mutes": mutes, "skips": n_skips, "cues": len(cues)}
 
+    def publish_many(self, items):
+        """Publish the filters of several movies. One that would only take a filter file away is left alone."""
+        out = {"published": 0, "mutes": 0, "nothing": 0, "failed": []}
+        for it in items:
+            st = self.state(it["id"])
+            try:
+                if self.job_of(it["id"]):
+                    raise ValueError("being worked on")
+                on = bool(self.word_ranges(it["id"])) or any(o["on"] for o in self.sync_other(it)) or any(x["on"] for x in self.sync_skips(it))
+                if not on and (st.get("hits") is None or self.filter_file(it).exists()):
+                    out["nothing"] += 1
+                    continue
+                out["mutes"] += self.publish(it)["mutes"]
+                out["published" if on else "nothing"] += 1
+            except (ValueError, OSError, RuntimeError) as e:
+                out["failed"].append(f"{it['name']}: {e}")
+        return out
+
     def clip(self, it, start, end, muted):
         """An mp3 of part of the movie's audio, optionally with the mutes applied."""
         start, end = max(0.0, start), min(end, start + 30)

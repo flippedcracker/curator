@@ -115,8 +115,22 @@ function wfRender() {
   $("#wfMore").hidden = rows.length <= wf.limit;
   $("#wfSelCount").textContent = `${wf.sel.size} selected`;
   $("#wfProcess").disabled = !wf.sel.size;
+  const ready = wfReady().length;
+  $("#wfPublish").disabled = !ready; $("#wfPublish").textContent = ready ? `Publish ${ready} ready` : "Publish";
   $("#wfSelAll").checked = rows.length > 0 && rows.every(r => wf.sel.has(r.id));
 }
+const wfReady = () => wf.rows.filter(r => wf.sel.has(r.id) && r.state === "ready");
+$("#wfPublish").onclick = async () => {
+  const rows = wfReady(), est = rows.filter(r => r.estimated).length;
+  if (!confirm(`Publish the filters of ${rows.length} movie${rows.length === 1 ? "" : "s"}?` + (est ? `\n\n${est} of them have mutes that were placed by estimate, which you may want to listen to first.` : ""))) return;
+  $("#wfPublish").disabled = true;
+  try {
+    const r = await api("/api/wf/publish-many", {method: "POST", body: {ids: rows.map(x => x.id)}});
+    toast(`${r.published} published` + (r.nothing ? `, ${r.nothing} had nothing to mute or skip` : "") + (r.failures ? `. ${r.failures} failed: ${r.failed[0]}` : ""));
+    wf.sel.clear();
+  } catch (e) { toast(e.message); }
+  poll(); wfLoadList();
+};
 $("#wfRows").addEventListener("click", e => {
   const tr = e.target.closest("tr[data-id]"); if (!tr) return;
   const id = tr.dataset.id;

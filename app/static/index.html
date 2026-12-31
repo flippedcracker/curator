@@ -138,6 +138,9 @@
   .tfiles td:first-child { overflow-wrap: anywhere; } .tfiles td:last-child { text-align: right; width: 46px; }
   .tfiles .tDel { height: 28px; width: 30px; padding: 0; background: none; border-color: transparent; color: var(--dim); }
   .tfiles .tDel:hover, .tfiles .tDel:focus-visible { color: var(--bad); border-color: var(--bad); }
+  .cu { max-width: 1000px; } .cu .card2 { margin-bottom: 14px; } .cu td { overflow-wrap: anywhere; } .cu td:last-child { text-align: right; width: 46px; }
+  .cu .tDel { height: 28px; width: 30px; padding: 0; background: none; border-color: transparent; color: var(--dim); }
+  .cu .tDel:hover, .cu .tDel:focus-visible { color: var(--bad); border-color: var(--bad); } .cu summary { cursor: pointer; } .cu .grp { border-top: 1px solid var(--line); padding: 8px 0; }
   .season { border: 1px solid var(--line); border-radius: var(--r); margin-bottom: 8px; background: var(--panel); }
   .season summary { display: flex; gap: 12px; align-items: center; padding: 8px 12px; cursor: pointer; }
   .season summary img { width: 30px; height: 45px; object-fit: cover; border-radius: 3px; }
@@ -278,6 +281,7 @@
     <button data-tab="show">TV shows</button>
     <button data-tab="artist">Music</button>
     <button data-tab="wf">Content filter</button>
+    <button data-tab="cleanup">Cleanup</button>
     <button data-tab="activity">Activity</button>
     <button data-tab="settings">Settings</button>
   </nav>
@@ -310,7 +314,7 @@
         <option value="eps" data-video>Episodes without .nfo</option>
         <option value="covers" data-music>Albums without a cover</option>
         <option value="broken">Broken files</option>
-        <option value="empty" data-movie>Damaged movie file</option>
+        <option value="empty" data-video>Damaged video file</option>
         <option value="length" data-video>Wrong length</option>
         <option value="noarr" data-movie>Not in Radarr</option>
         <option value="noarr" data-show>Not in Sonarr</option>
@@ -383,6 +387,7 @@
       <div class="bulk">
         <label class="row-flex"><input type="checkbox" class="chk" id="wfSelAll"> <span id="wfSelCount">0 selected</span></label>
         <span class="spacer"></span>
+        <button id="wfPublish" disabled title="Write the filter files of the selected movies that are ready">Publish</button>
         <button id="wfProcess" class="primary" disabled title="Load subtitles if needed and find the listed words in each selected movie">Find the words</button>
       </div>
       <table>
@@ -418,6 +423,8 @@
       <div id="pMatch" data-s="match" hidden></div>
     </div>
   </section>
+
+  <section id="cleanupView" hidden></section>
 
   <section id="activityView" hidden>
     <div id="waiting"></div>
@@ -603,7 +610,7 @@ function matches(i) {
     case "covers": return m.includes("album covers");
     case "eps": return m.includes("episode nfos");
     case "broken": return i.broken_count > 0;
-    case "empty": return i.empty > 0;
+    case "empty": return i.empty > 0 || i.empty_episodes > 0;
     case "length": return i.length_issues > 0;
     case "noarr": return i.arr === false;
     case "filtered": return !!i.filter?.has_filter;
@@ -631,6 +638,7 @@ function filesCell(i) {
   }
   if (i.broken_count) s += ` <span class="b no" title="Files that exist but aren't valid images or are empty">${i.broken_count} broken</span>`;
   if (i.empty) s += ` <span class="b no" title="Parts of the movie file were never written. It needs downloading again.">${i.empty}% empty</span>`;
+  if (i.empty_episodes) s += ` <span class="b no" title="Parts of these files were never written. They need downloading again.">${i.empty_episodes} damaged</span>`;
   if (i.filter?.has_filter) s += ` <span class="b info" title="This movie has a content filter for Rivulet">Filter</span>`;
   if (i.arr === false) s += ` <span class="b info">Not in ${i.kind === "movie" ? "Radarr" : "Sonarr"}</span>`;
   if (i.length_issues) s += ` <span class="b part" title="Files much shorter or longer than TMDB's runtime, or unreadable">${i.length_issues} wrong length</span>`;
@@ -669,7 +677,8 @@ function cardHtml(i) {
   const yr = i.match?.year || i.guess_year;
   const miss = i.missing.length ? `<div class="miss" title="Missing: ${esc(i.missing.join(", "))}">Missing ${esc(i.missing.join(", "))}</div>`
                                 : `<div class="miss ok">Complete</div>`;
-  const bad = i.empty ? `<div class="state-error" title="Parts of the movie file were never written. It needs downloading again.">File ${i.empty}% empty</div>` : "";
+  const bad = i.empty ? `<div class="state-error" title="Parts of the movie file were never written. It needs downloading again.">File ${i.empty}% empty</div>`
+    : i.empty_episodes ? `<div class="state-error" title="Parts of these files were never written. They need downloading again.">${i.empty_episodes} damaged episode${i.empty_episodes === 1 ? "" : "s"}</div>` : "";
   return `<div class="card${sq ? " sq" : ""}${selected.has(i.id) ? " sel" : ""}" data-id="${esc(i.id)}">
     <input type="checkbox" class="chk" ${selected.has(i.id) ? "checked" : ""}>${v}
     <div class="name" title="${esc(i.name)}">${esc(i.name)}</div><div class="sub">${yr ? esc(yr) : "&nbsp;"}</div>${bad}${miss}</div>`;
@@ -947,11 +956,13 @@ function setTab(t, of = t) {
   $("#titleView").hidden = t !== null;
   $("#libView").hidden = !isLib;
   $("#activityView").hidden = t !== "activity";
+  $("#cleanupView").hidden = t !== "cleanup";
   $("#settingsView").hidden = t !== "settings";
   $("#wfView").hidden = t !== "wf";
   $("#keyBanner").hidden = lib.has_key || !(t === "movie" || t === "show");
   $("#fanartBanner").hidden = lib.has_fanart_key || t !== "artist";
   if (t === "wf") wfShow();
+  if (t === "cleanup") cuShow();
   if (isLib) {
     if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } }
     document.querySelectorAll("#filter option[data-video]").forEach(o => o.hidden = t === "artist");
@@ -974,15 +985,16 @@ async function poll() {
   clearTimeout(pollTimer);
   let s;
   try { s = await api("/api/jobs"); } catch { pollTimer = setTimeout(poll, 10000); return; }
-  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.empty?.running || s.lengths?.running || s.wf?.current || s.wf?.queued;
+  const busy = s.scanning || s.queued || s.current || s.intro_pending || s.empty?.running || s.lengths?.running || s.wf?.current || s.wf?.queued || s.cleanup?.running;
   const st = $("#status");
   st.classList.toggle("busy", !!busy);
   // Scanning can't be stopped (it's quick); everything else can.
-  $("#stopBtn").hidden = !(s.queued || s.current || s.intro_pending || s.empty?.running || s.lengths?.running || s.wf?.current || s.wf?.queued || s.wf?.probe?.running);
+  $("#stopBtn").hidden = !(s.queued || s.current || s.intro_pending || s.empty?.running || s.lengths?.running || s.wf?.current || s.wf?.queued || s.wf?.probe?.running || s.cleanup?.running);
   st.textContent = s.scanning ? "Scanning library…" : s.current ? `Working · ${s.queued} queued` : s.intro_pending ? `Finding intros & credits · ${s.intro_pending} episodes`
+    : s.cleanup?.running ? (s.cleanup.running === "look" ? `Looking for leftovers · ${s.cleanup.done} files` : `Cleaning up · ${s.cleanup.done}/${s.cleanup.total}`)
     : s.empty?.running ? `Checking for empty files · ${s.empty.done}/${s.empty.total}`
     : s.lengths?.running ? `Checking lengths · ${s.lengths.done}/${s.lengths.total}` : wfStatusText(s) || "Idle";
-  wfPoll(s);
+  wfPoll(s); cuPoll(s);
   $("#waiting").innerHTML = s.replacing?.length ? `<div class="card2"><h3>Waiting for a new file · ${s.replacing.length}</h3>${s.replacing.map(w => `<div class="row-flex" style="padding:4px 0">
       <b>${esc(w.name)}</b> <span class="sub">since ${new Date(w.t * 1000).toLocaleString()}</span> ${w.warning ? `<span class="state-error">${esc(w.warning)}</span>` : ""}
       <span class="spacer"></span><a class="btn" href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.server)} ↗</a> <button class="link wForget" data-id="${esc(w.id)}" title="Take it off this list. ${esc(w.server)} goes on looking.">Dismiss</button></div>`).join("")}</div>` : "";
@@ -1062,6 +1074,7 @@ new ResizeObserver(() => {
 }).observe(document.body);
 </script>
 <script src="/wordfilter.js"></script>
+<script src="/cleanup.js"></script>
 <script src="/title.js"></script>
 </body>
 </html>

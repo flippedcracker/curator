@@ -2,7 +2,8 @@
 
 Any number of servers can be set up (say, one Radarr for HD and one for UHD). Each one's library is
 fetched as a whole and kept as a trimmed copy, so the lists here never wait for it; opening a title
-asks for that one entry again, with its download queue. Curator only ever reads from them.
+asks for that one entry again, with its download queue. Curator only reads from them, except when a
+person asks for a damaged movie to be replaced (replace_file).
 
 They usually see the media under other paths ("/movies-uhd/Heat (1995)", "/tv/shows/24"), so entries
 are matched by the last folders of the path, then by TMDB, IMDb or TVDB id.
@@ -59,17 +60,52 @@ def clean_servers(new: list, old: list) -> list:
 
 
 def fetch(server: dict, path: str, timeout=60, **params):
+    return call(server, "GET", path, None, timeout, **params)
+
+
+def call(server: dict, method: str, path: str, body=None, timeout=30, **params):
     q = f"?{urllib.parse.urlencode(params)}" if params else ""
-    req = urllib.request.Request(f"{server['url']}/api/v3/{path}{q}", headers={"X-Api-Key": server["key"], "Accept": "application/json"})
+    req = urllib.request.Request(f"{server['url']}/api/v3/{path}{q}", method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"X-Api-Key": server["key"], "Accept": "application/json", "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+            text = r.read()
+            return json.loads(text) if text or method == "GET" else None
     except urllib.error.HTTPError as e:
         raise ArrError(f"{server['name']} said {e.code}" + (" (wrong API key?)" if e.code in (401, 403) else ""))
     except ValueError:
         raise ArrError(f"{server['name']} didn't send what Curator expected: is {server['url']} the right address?")
     except OSError as e:
         raise ArrError(f"{server['name']} didn't answer at {server['url']} ({getattr(e, 'reason', None) or e})")
+
+
+def movie_file(server: dict, entry: dict, name: str, size: int) -> dict:
+    """Radarr's record of a movie's file, only if it is exactly this one."""
+    e = fetch(server, f"movie/{entry['id']}", 15)
+    f = e.get("movieFile") or {}
+    if not e.get("hasFile") or not f.get("id"):
+        raise ArrError(f"{server['name']} doesn't know about this file. Use Refresh & Scan there first.")
+    if tail(f.get("relativePath") or f.get("path"), 1) != name.lower() or f.get("size") != size:
+        raise ArrError(f"{server['name']} has another file for this movie. Use Refresh & Scan there first.")
+    return f
+
+
+def recycle_bin(server: dict) -> str:
+    """The folder Radarr moves deleted files to; empty when it deletes them for good."""
+    return fetch(server, "config/mediamanagement", 15).get("recycleBin") or ""
+
+
+def replace_file(server: dict, entry: dict, file_id: int):
+    """Delete the movie's file and have Radarr look for a new one. Radarr may stop monitoring a movie whose
+    file is deleted, so that is switched on afterwards: it keeps looking when nothing is found right away.
+    Raises ArrError with .deleted set when the file is gone but the search didn't start."""
+    call(server, "DELETE", f"moviefile/{file_id}")
+    try:
+        call(server, "PUT", "movie/editor", {"movieIds": [entry["id"]], "monitored": True})
+        call(server, "POST", "command", {"name": "MoviesSearch", "movieIds": [entry["id"]]})
+    except ArrError as e:
+        e.deleted = True
+        raise
 
 
 def tail(path: str, n: int) -> str:
@@ -189,7 +225,7 @@ class Arrs:
         """One entry as the title page shows it, asked for anew; the saved copy when that fails."""
         out = {"server": server["name"], "type": server["type"], "url": page_url(server, entry), "same_folder": same,
                "title": entry.get("title"), "monitored": entry.get("monitored"), "has_file": entry.get("hasFile"),
-               "path": entry.get("path"), "error": None, "queue": []}
+               "id": server["id"], "path": entry.get("path"), "error": None, "queue": []}
         movie = server["type"] == "radarr"
         try:
             with ThreadPoolExecutor(2) as pool:

@@ -59,13 +59,16 @@ and serves those markers to other apps.
 - **A page for every title.** Plot, cast, ratings, release dates and links to
   TMDB, IMDb and TVDB; what is inside the movie file (resolution, HDR, audio and
   subtitle tracks); each season's episodes, including the ones that are missing;
-  artwork, checks, the match, and the movie's content filter. Each page has its
+  artwork, checks, every file in its folder (each can be deleted), the match, and the movie's content filter. Each page has its
   own address, so it can be bookmarked.
 - **Radarr and Sonarr.** Add any number of them in Settings (say, one Radarr for
   HD and one for UHD). A title's page then shows its status, quality and
   downloads there and links to its entry, and the lists can show what isn't in
   them. Entries are matched by folder, then by TMDB, IMDb or TVDB id; the
-  servers may see the media under other paths. Curator only reads from them.
+  servers may see the media under other paths. Curator only reads from them,
+  with one exception: "Replace" on a damaged movie's page has Radarr delete the
+  file (after checking it again and asking you) and search for a new one. The
+  Activity tab lists the movies still waiting for theirs.
   With a Webhook connection in each (Settings shows the address and key), they
   tell Curator about every imported, replaced, renamed or deleted file, and it
   scans just that title, including the check for empty files.

@@ -58,7 +58,7 @@ DEFAULT_SETTINGS = {
 }
 
 lock = threading.RLock()
-store = {"settings": dict(DEFAULT_SETTINGS), "matches": {}}   # saved to STATE_FILE
+store = {"settings": dict(DEFAULT_SETTINGS), "matches": {}, "replacing": {}}   # saved to STATE_FILE
 index = {"items": {}, "scanned_at": 0, "scanning": False}     # saved to INDEX_FILE
 jobs = queue.Queue()
 job_state = {"queued": {}, "current": None, "done": 0}        # id -> action
@@ -133,6 +133,7 @@ def run_scan():
         with lock:
             index["items"] = items
             index["scanned_at"] = time.time()
+        settle_replacements()
         save_index()
         if wf:
             movies = [it for it in items.values() if it["kind"] == "movie"]
@@ -305,15 +306,95 @@ def sync_folder(kind: str, rel: str):
                 store["matches"][new[0]] = store["matches"].pop(gone[0])   # the same movie in a new file
         names = {i: index["items"].pop(i)["name"] for i in gone}
         index["items"].update(found)
+    settle_replacements()
     save_index()
     if moved:
         save_store()
     for i, name in names.items():
+        if i in store["replacing"]:
+            continue                          # said when it was deleted
         if i in moved:
             note(f"{name}: the file was replaced by {Path(found[moved[i]]['file']).name}", moved[i])
         else:
             note(f"{name}: no longer in the library")
     return list(found), gone, moved
+
+
+# ------------------------------------------------------------------ replacing a damaged movie
+def settle_replacements():
+    """Movies waiting for a new file that now have one: hand the match on and stop waiting."""
+    done = []
+    with lock:
+        for old, w in list(store["replacing"].items()):
+            for i, x in index["items"].items():
+                if x["kind"] != "movie" or Path(x["file"]).parent.as_posix() != w["folder"]:
+                    continue
+                try:
+                    st = (MOVIES_DIR / x["file"]).stat()
+                except OSError:
+                    continue                  # listed by a scan that began before the file was deleted
+                if i == old and [st.st_size, int(st.st_mtime)] == w["stamp"]:
+                    continue
+                if i != old and i not in store["matches"] and old in store["matches"]:
+                    store["matches"][i] = store["matches"].pop(old)
+                del store["replacing"][old]
+                done.append((i, x["name"]))
+                break
+    for i, name in done:
+        note(f"{name}: the new file is here", i)
+    if done:
+        save_store()
+
+
+def replaceable(item_id: str, server_id: str):
+    """(item, server, Radarr's entry, Radarr's file record, percent empty), checked anew: the file is
+    damaged right now, and it is the very file this Radarr has for the movie."""
+    it = get_item(item_id)
+    if it["kind"] != "movie":
+        raise HTTPException(400, "Only movies can be replaced")
+    if item_id in store["replacing"]:
+        raise HTTPException(409, "This movie is already being replaced")
+    found = next(((s, e) for s, e, same in arrs.entries("movie", *arr_key(it)) if same and s["id"] == server_id), None)
+    if not found:
+        raise HTTPException(400, "That Radarr doesn't have this movie's folder")
+    if not it["own_folder"]:
+        raise HTTPException(400, "This folder holds several video files, so Curator can't tell which one Radarr would delete")
+    f = MOVIES_DIR / it["file"]
+    share, _ = empties.get(f, fresh=True)
+    empties.save()
+    if share is None:
+        raise HTTPException(503, "The file can't be read right now, so nothing was deleted")
+    if not holes.percent(share):
+        raise HTTPException(409, "This file has no empty parts any more, so nothing was deleted")
+    try:
+        record = arr.movie_file(*found, f.name, f.stat().st_size)
+    except (arr.ArrError, OSError) as e:
+        raise HTTPException(400, str(e))
+    return it, *found, record, holes.percent(share)
+
+
+def replace_movie(item_id: str, server_id: str) -> dict:
+    with replace_lock:                        # one at a time: a double click must not search twice
+        it, server, entry, record, pct = replaceable(item_id, server_id)
+        st = (MOVIES_DIR / it["file"]).stat()
+        warning = None
+        try:
+            arr.replace_file(server, entry, record["id"])
+        except arr.ArrError as e:
+            if not getattr(e, "deleted", False):
+                raise HTTPException(502, f"Nothing was deleted: {e}")
+            warning = f"The damaged file was deleted, but the search didn't start: {e}"
+        with lock:
+            store["replacing"][item_id] = {"name": it["name"], "folder": Path(it["file"]).parent.as_posix(), "server": server["name"],
+                                           "url": arr.page_url(server, entry), "t": time.time(), "warning": warning,
+                                           "stamp": [st.st_size, int(st.st_mtime)]}
+        save_store()
+        note(f"{it['name']}: damaged file ({pct}% empty) deleted by {server['name']}, " + (warning or "which is now looking for a new one"))
+    try:
+        sync_folder("movie", Path(it["file"]).parent.as_posix())
+    except HTTPException:
+        pass
+    return {"ok": True, "warning": warning, "server": server["name"]}
 
 
 def rescan_title(item_id: str) -> str | None:
@@ -362,6 +443,7 @@ def check_title(item_id: str):
 HOOK_WAIT = 20                                # seconds of quiet before a folder is scanned: a season pack sends many
 hook_due = {}                                 # (kind, folder) -> when to scan it
 hook_wake = threading.Event()
+replace_lock = threading.Lock()
 
 
 def library_folder(kind: str, path) -> str | None:
@@ -800,6 +882,7 @@ async def lifespan(_app):
         saved = json.loads(STATE_FILE.read_text())
         store["settings"].update(saved.get("settings", {}))
         store["matches"] = saved.get("matches", {})
+        store["replacing"] = saved.get("replacing", {})
     except (OSError, ValueError):
         pass
     if not store["settings"].get("marker_api_key"):
@@ -1035,6 +1118,106 @@ def arr_hook(request: Request, body: dict):
     return {"result": hook_event(body)}
 
 
+# ------------------------------------------------------------------ the files in a title's folder
+def title_files(it):
+    """(folder, whole, [{"path", "size", "modified", "kind"}]): every file in the title's own folder and below. When other
+    titles live in or under that folder, whole is False and only the files named after this one's video are listed."""
+    root = library_root(it["kind"])
+    video = Path(it["file"]).name if it["kind"] == "movie" else None
+    rel = Path(it["file"]).parent.as_posix() if video else it["file"]
+    folder = root / rel
+    with lock:
+        alone = rel != "." and not any(x["id"] != it["id"] and x["kind"] == it["kind"] and x["file"].startswith(rel + "/")
+                                       for x in index["items"].values())
+    out = []
+    for d, dirs, names in os.walk(folder):        # doesn't go into linked folders
+        if not alone:
+            dirs.clear()
+            stem = Path(it["file"]).stem
+            names = [n for n in names if n == video or n.startswith((stem + ".", stem + "-"))]
+        for n in names:
+            f = Path(d) / n
+            try:
+                st = f.lstat()
+            except OSError:
+                continue
+            ext = f.suffix.lower()
+            kind = ("main" if video and n == video and Path(d) == folder else "video" if library.is_video(f) else "audio" if ext in (".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".wma", ".ape")
+                    else "subtitles" if ext in (".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup") else "image" if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".tbn")
+                    else "metadata" if ext in (".nfo", ".xml") else "other")
+            out.append({"path": f.relative_to(folder).as_posix(), "size": st.st_size, "modified": int(st.st_mtime), "kind": kind})
+    out.sort(key=lambda x: (x["path"].count("/") > 0, x["path"].lower()))
+    return folder, alone, out
+
+
+@app.get("/api/title/files")
+def get_title_files(id: str):
+    folder, whole, files = title_files(get_item(id))
+    return {"folder": folder.name, "whole": whole, "files": files}
+
+
+class DeleteFile(BaseModel):
+    id: str
+    path: str             # as listed, with the size and date it was listed with
+    size: int
+    modified: int
+
+
+@app.post("/api/title/files/delete")
+def delete_title_file(body: DeleteFile):
+    """Delete one listed file for good. Only what a fresh listing shows can be deleted, and only if it hasn't changed since."""
+    it = get_item(body.id)
+    folder, _, files = title_files(it)
+    f = next((x for x in files if x["path"] == body.path), None)
+    if not f:
+        raise HTTPException(404, "That file isn't in this title's folder any more")
+    if (f["size"], f["modified"]) != (body.size, body.modified):
+        raise HTTPException(409, "That file changed since it was listed, so it wasn't deleted")
+    try:
+        (folder / f["path"]).unlink()
+    except OSError as e:
+        raise HTTPException(500, f"Couldn't delete it: {e.strerror or e}")
+    note(f"{it['name']}: {f['path']} deleted by hand", it["id"])
+    ids, _, _ = sync_folder(it["kind"], Path(it["file"]).parent.as_posix() if it["kind"] == "movie" else it["file"])
+    if it["id"] in ids and wf and it["kind"] == "movie":
+        wf.sources(get_item(it["id"]), fresh=True)     # it may have been its subtitles
+    return {"ok": True, "id": it["id"] if it["id"] in ids else None}
+
+
+class Replace(BaseModel):
+    id: str
+    server: str           # the id of the Radarr to do it
+
+
+@app.post("/api/title/replace/check")
+def replace_check(body: Replace):
+    """What replacing would do, for the question before it."""
+    it, server, _, record, pct = replaceable(body.id, body.server)
+    try:
+        bin_ = arr.recycle_bin(server)
+    except arr.ArrError as e:
+        raise HTTPException(502, str(e))
+    return {"file": Path(it["file"]).name, "size": record["size"], "empty": pct, "server": server["name"], "recycle_bin": bin_}
+
+
+@app.post("/api/title/replace")
+def replace_title(body: Replace):
+    return replace_movie(body.id, body.server)
+
+
+class Forget(BaseModel):
+    id: str
+
+
+@app.post("/api/replacing/forget")
+def replacing_forget(body: Forget):
+    """Stop listing a movie as waiting for its new file. Radarr goes on as before."""
+    with lock:
+        store["replacing"].pop(body.id, None)
+    save_store()
+    return {"ok": True}
+
+
 class ScanTitle(BaseModel):
     id: str
 
@@ -1130,6 +1313,7 @@ def jobs_status():
                 "current_action": cur[0] if cur else None, "done": job_state["done"],
                 "intro_pending": len(intros.pending) if intros else 0,
                 "lengths": dict(length_state), "empty": dict(empty_state), "wf": wf.status() if wf else None,
+                "replacing": sorted(({"id": i, **{k: w.get(k) for k in ("name", "server", "url", "t", "warning")}} for i, w in store["replacing"].items()), key=lambda w: -w["t"]),
                 "scanning": index["scanning"], "activity": list(activity)[:60]}
 
 

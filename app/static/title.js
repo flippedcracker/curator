@@ -9,7 +9,7 @@ let tp = null;   // {id, section, item, facts, arr, file, seasons: {n: rows}, op
 const titleHash = (id, section) => `#title/${encodeURIComponent(id)}${section ? "/" + section : ""}`;
 const goTitle = (id, section) => { location.hash = titleHash(id, section); };
 
-const fmtSize = b => b == null ? "" : b >= 1e12 ? `${(b / 1e12).toFixed(2)} TB` : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`;
+const fmtSize = b => b == null ? "" : b >= 1e12 ? `${(b / 1e12).toFixed(2)} TB` : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.ceil(b / 1000)} KB`;
 const fmtDate = d => { if (!d) return ""; const x = new Date(d.length === 10 ? d + "T12:00" : d); return Number.isNaN(+x) ? "" : x.toLocaleDateString(undefined, {year: "numeric", month: "short", day: "numeric"}); };
 const fmtMin = m => m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`;
 const langName = c => { if (!c || c === "und") return ""; try { return new Intl.DisplayNames(undefined, {type: "language"}).of(c) || c; } catch { return c; } };
@@ -44,6 +44,7 @@ function showSection() {
   const s = tp.section;
   document.querySelectorAll("#tPanes > div").forEach(p => p.hidden = p.dataset.s !== s);
   document.querySelectorAll("#tTabs a").forEach(a => a.classList.toggle("on", a.dataset.s === s));
+  if (s === "files" && tp.item && !tp.files) loadFiles();
   if (s === "filter" && tp.item && wf.openId !== tp.id) wfOpen(tp.id);
 }
 // (Re)load the item itself; fresh re-reads its folder first.
@@ -67,6 +68,23 @@ function loadParts(id) {
   part("facts", "facts"); part("arr", "arr");
   if (tp.item?.kind === "movie") part("file", "file");
 }
+// Replace a damaged movie: the server checks the file again first, then this asks, then Radarr deletes and searches.
+async function replaceTitle(server) {
+  const t = tp, body = {id: t.id, server};
+  const busy = on => { t.replacing = on; if (tp === t) renderHero(); };
+  busy(true);
+  try {
+    const c = await api("/api/title/replace/check", {method: "POST", body});
+    if (tp !== t) return;
+    if (!confirm(`Replace this movie?\n\n${c.file}\n${fmtSize(c.size)}, about ${c.empty}% empty\n\n${c.server} will ${c.recycle_bin ? `move the file to its recycle bin (${c.recycle_bin})` : "delete the file for good (it has no recycle bin)"}, `
+      + `then search for a new one and download the best it finds. If it finds nothing now, it keeps looking, and until then you won't have this movie.`)) { busy(false); return; }
+    const r = await api("/api/title/replace", {method: "POST", body});
+    t.replacing = false;
+    await loadLibrary(); poll();
+    toast(r.warning || `Deleted. ${r.server} is looking for a new file.`);
+    if (tp === t) location.hash = "activity";
+  } catch (e) { toast(e.message); busy(false); }
+}
 async function scanTitle() {
   const t = tp, id = t.id, kind = t.item.kind;
   t.scanning = true; renderHero();
@@ -78,7 +96,7 @@ async function scanTitle() {
   if (tp !== t) return;                        // moved on meanwhile
   if (!r.id) { toast("This title is no longer in the library"); location.hash = kind; return; }
   if (r.id !== id) { toast("The file was replaced: showing the new one"); goTitle(r.id, t.section); return; }
-  t.seasons = {};
+  t.seasons = {}; t.files = null;
   await openItem(id);
   if (tp === t && kind !== "artist") loadParts(id);
   if (tp === t && wf.openId === id && !wf.dirty) wfOpen(id);
@@ -116,6 +134,7 @@ function renderHero() {
     ids.imdb && ext(`https://www.imdb.com/title/${encodeURIComponent(ids.imdb)}/`, "IMDb"),
     i.kind === "show" && ids.tvdb && ext(`https://www.thetvdb.com/?tab=series&id=${encodeURIComponent(ids.tvdb)}`, "TVDB"),
     a?.trailer && ext(`https://www.youtube.com/watch?v=${encodeURIComponent(a.trailer)}`, "Trailer")];
+  const owners = (tp.arr?.entries || []).filter(e => e.type === "radarr" && e.same_folder && e.has_file);
   $("#tHero").innerHTML = `${i.has.fanart ? `<div class="back" style="background-image:url('${artUrl(i, "fanart", 1280).replace(/'/g, "%27")}')"></div>` : ""}
     <div class="in">
       ${i.has.poster ? `<img class="poster${music ? " sq" : ""}" src="${artUrl(i, "poster", 400)}" alt="">` : `<div class="poster none${music ? " sq" : ""}">no ${music ? "photo" : "poster"}</div>`}
@@ -130,8 +149,10 @@ function renderHero() {
       </div>
     </div>
     ${i.empty ? `<div class="alert">About ${i.empty}% of this movie file is empty: the data was never written, so playback stops and skipping hangs.
-      It can't be repaired. ${a?.same_folder ? `Delete the file and search for a new one in <a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.server)}</a>.` : "Delete it and download it again."}</div>` : ""}`;
+      It can't be repaired. ${owners.length ? `<div class="row-flex">${owners.map(e => `<button class="tReplace" data-server="${esc(e.id)}" ${tp.replacing ? "disabled" : ""}>${tp.replacing ? "Working…" : `Replace with ${esc(e.server)}…`}</button>`).join("")}
+        <span>Deletes this file and searches for a new one. You'll be asked first.</span></div>` : tp.arr ? "Delete it and download it again." : ""}</div>` : ""}`;
   $("#tScan").onclick = scanTitle;
+  $("#tHero").querySelectorAll(".tReplace").forEach(b => b.onclick = () => replaceTitle(b.dataset.server));
   $("#tBack").onclick = () => { location.hash = i.kind; };
   document.title = `${title} · Curator`;
 }
@@ -283,13 +304,52 @@ function renderFiles() {
   h += `<div class="row-flex" style="margin-top:10px"><button class="primary tWrite">Write missing files</button><button id="dReplace">Replace all files</button>
     ${i.queued ? `<span class="sub">${i.queued === "working" ? "Working on it now…" : "Queued"}</span>` : ""}</div>`;
   if (i.log?.length) h += `<h3 style="margin-top:18px">What Curator did here</h3><div class="log">${i.log.map(l => `${new Date(l.t * 1000).toLocaleString()}\n  ${l.lines.map(esc).join("\n  ")}`).join("\n\n")}</div>`;
-  $("#pFiles").innerHTML = h + `</div>`;
+  $("#pFiles").innerHTML = h + `</div><div class="card2" id="tFiles"></div>`;
+  renderFileList();
   $("#dReplace").onclick = async () => {
     if (!confirm("Replace this item's .nfo files and artwork?")) return;
     const id = tp.id;
     await api("/api/write", {method: "POST", body: {ids: [id], replace: true}}); toast("Queued"); poll(); setTimeout(() => refreshTitle(id), 300);
   };
 }
+// ------------------------------------------------------------ every file in the folder, each can be deleted
+const FILE_KIND = {main: "The movie", video: "Video", audio: "Audio", subtitles: "Subtitles", image: "Image", metadata: "Metadata", other: "Other"};
+async function loadFiles() {
+  const t = tp;
+  t.files = {loading: true}; renderFileList();
+  let r; try { r = await api("/api/title/files?id=" + encodeURIComponent(t.id)); } catch (e) { r = {error: e.message}; }
+  t.files = r; if (tp === t) renderFileList();
+}
+function renderFileList() {
+  const x = tp.files, box = $("#tFiles"); if (!box) return;
+  if (!x || x.loading) { box.innerHTML = `<h3>In the folder</h3><p class="sub">Looking…</p>`; return; }
+  if (x.error) { box.innerHTML = `<h3>In the folder</h3><p class="state-error">${esc(x.error)}</p>`; return; }
+  const n = tp.allFiles ? x.files.length : 100;
+  box.innerHTML = `<h3>In the folder · ${x.files.length} file${x.files.length === 1 ? "" : "s"} · ${fmtSize(x.files.reduce((a, f) => a + f.size, 0))}</h3>
+    ${x.whole ? "" : `<p class="sub">Other titles share this folder, so only the files named after this one are listed.</p>`}
+    <table class="tfiles"><thead><tr><th>File</th><th class="hide-sm">What</th><th>Size</th><th class="hide-sm">Changed</th><th></th></tr></thead><tbody>${x.files.slice(0, n).map((f, k) =>
+      `<tr><td>${esc(f.path)}</td><td class="hide-sm"><span class="b ${f.kind === "main" ? "ok" : "info"}">${FILE_KIND[f.kind]}</span></td><td class="nowrap">${fmtSize(f.size)}</td>
+        <td class="sub nowrap hide-sm">${new Date(f.modified * 1000).toLocaleDateString()}</td><td><button class="tDel" data-k="${k}">Delete…</button></td></tr>`).join("")}</tbody></table>
+    ${x.files.length > n ? `<div class="more"><button id="tAllFiles">Show all ${x.files.length}</button></div>` : ""}`;
+}
+async function deleteFile(f) {
+  const t = tp, i = t.item, arr = i.kind === "movie" ? "Radarr" : "Sonarr";
+  const extra = f.kind === "main" ? `\n\nThis is the movie itself. It will leave Curator's library, and nothing downloads it again. ${t.arr?.entries?.length ? "Radarr will only notice at its next refresh." : ""}`
+    : f.kind === "video" && i.kind === "show" ? `\n\nThis is a video file${t.arr?.entries?.length ? `. ${arr} will only notice at its next refresh, and may then download it again if the episode is monitored` : ""}.` : "";
+  if (!confirm(`Delete this file for good?\n\n${f.path}\n${fmtSize(f.size)}${extra}`)) return;
+  let r;
+  try { r = await api("/api/title/files/delete", {method: "POST", body: {id: t.id, path: f.path, size: f.size, modified: f.modified}}); }
+  catch (e) { toast(e.message); if (tp === t) loadFiles(); return; }
+  toast("Deleted"); await loadLibrary(); poll();
+  if (tp !== t) return;
+  if (!r.id) { location.hash = i.kind; return; }
+  t.seasons = {}; loadFiles(); await openItem(t.id);
+  if (tp === t && wf.openId === t.id && !wf.dirty) wfOpen(t.id);
+}
+$("#pFiles").addEventListener("click", e => {
+  if (e.target.classList.contains("tDel")) deleteFile(tp.files.files[+e.target.dataset.k]);
+  else if (e.target.id === "tAllFiles") { tp.allFiles = true; renderFileList(); }
+});
 $("#titleView").addEventListener("click", async e => {
   if (!e.target.classList.contains("tWrite")) return;
   const id = tp.id;

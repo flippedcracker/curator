@@ -13,6 +13,10 @@ def start(answers: dict):
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.sent = json.loads(self.rfile.read(n)) if n else None
+            if self.command != "GET":
+                return self.change()
             path = self.path.split("?")[0].removeprefix("/api/v3/")
             seen.append((self.command, self.path, self.headers.get("X-Api-Key")))
             code = 401 if self.headers.get("X-Api-Key") != KEY else 200 if path in answers else 404
@@ -21,6 +25,16 @@ def start(answers: dict):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(body)
+
+        def change(self):
+            """DELETE, PUT, POST: recorded with what was sent, and answered by answers["on change"]."""
+            path = self.path.split("?")[0].removeprefix("/api/v3/")
+            seen.append((self.command, path, self.sent))
+            ok = self.headers.get("X-Api-Key") == KEY and answers.get("on change", lambda *a: False)(self.command, path, self.sent)
+            self.send_response(200 if ok else 500)
+            self.end_headers()
+            self.wfile.write(b"{}" if ok else b"")
+        do_DELETE = do_PUT = do_POST = do_GET
 
         def log_message(self, *a):
             pass

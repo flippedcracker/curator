@@ -899,6 +899,159 @@ def test_arr_hook():
     main.rescan_title("show:shows-horror/Chucky")
 
 
+def test_replace():
+    """Replacing deletes only a file that is damaged right now and is the one Radarr has, then searches."""
+    import urllib.request as ur
+    from fastapi import HTTPException
+    import fake_arr
+    from app import arr
+    if not main.index["items"]:
+        test_end_to_end()
+    d = main.MOVIES_DIR / "movies/Damaged (2003)"
+    d.mkdir()
+    size, old = 12 * 1024 * 1024, 1_600_000_000
+    f = d / "Damaged (2003) Remux-1080p.mkv"
+
+    def put(data, name=f):
+        name.write_bytes(data)
+        os.utime(name, (old, old))
+    put(bytes(size))
+    one = "movie:movies/Damaged (2003)/Damaged (2003) Remux-1080p.mkv"
+    main.sync_folder("movie", "movies/Damaged (2003)")
+    main.set_match(one, tmdb_id=5, title="Damaged", state="picked")
+    m = fake_arr.movie(1, "/movies/Damaged (2003)", 5)
+    rec = m["movieFile"] = {"id": 77, "relativePath": f.name, "size": size}
+    broken = set()
+
+    def change(method, path, body):
+        if path in broken:
+            return False
+        if method == "DELETE":
+            f.unlink()
+        return True
+    stubbed, ur.urlopen = ur.urlopen, REAL_URLOPEN
+    url, seen, stop = fake_arr.start({"movie": [m], "movie/1": m, "config/mediamanagement": {"recycleBin": ""}, "on change": change})
+    s = {"id": "r", "type": "radarr", "name": "Radarr", "url": url, "key": fake_arr.KEY, "link": ""}
+    main.store["settings"]["arrs"] = [s]
+    changes = lambda: [(a, b, c) for a, b, c in seen if a != "GET"]
+    body = main.Replace(id=one, server="r")
+
+    def refused(code, why):
+        try:
+            main.replace_title(body)
+            raise AssertionError("replaced it anyway")
+        except HTTPException as e:
+            assert e.status_code == code and why in e.detail, e.detail
+        assert not changes() and f.exists()
+    try:
+        main.arrs.refresh()
+        assert main.replace_check(body) == {"file": f.name, "size": size, "empty": 100, "server": "Radarr", "recycle_bin": ""}
+        put(os.urandom(size))                                          # sound by now, though still listed as damaged
+        refused(409, "no empty parts")
+        put(bytes(size))
+        for k, v in (("size", size + 1), ("relativePath", "Another.mkv")):
+            was, rec[k] = rec[k], v
+            refused(400, "another file")
+            rec[k] = was
+        extra = d / "Second.mkv"
+        extra.touch()
+        main.sync_folder("movie", "movies/Damaged (2003)")
+        refused(400, "several video files")
+        extra.unlink()
+        main.sync_folder("movie", "movies/Damaged (2003)")
+        broken.add("moviefile/77")                                     # Radarr can't delete it: nothing else is asked
+        try:
+            main.replace_title(body)
+            raise AssertionError("went on without deleting")
+        except HTTPException as e:
+            assert e.status_code == 502 and "Nothing was deleted" in e.detail
+        assert [c[0] for c in changes()] == ["DELETE"] and one not in main.store["replacing"]
+        seen.clear()
+        broken.clear()
+
+        assert main.replace_title(body)["warning"] is None
+        assert changes() == [("DELETE", "moviefile/77", None), ("PUT", "movie/editor", {"movieIds": [1], "monitored": True}),
+                             ("POST", "command", {"name": "MoviesSearch", "movieIds": [1]})]
+        assert one not in main.index["items"] and [w["name"] for w in main.jobs_status()["replacing"]] == ["Damaged (2003)"]
+        main.sync_folder("movie", "movies/Damaged (2003)")             # Radarr's own message about the delete: still waiting
+        assert one in main.store["replacing"]
+
+        put(os.urandom(size), d / "Damaged (2003) Bluray-1080p.mkv")   # the new file: waiting is over, the match is kept
+        main.sync_folder("movie", "movies/Damaged (2003)")
+        two = "movie:movies/Damaged (2003)/Damaged (2003) Bluray-1080p.mkv"
+        assert not main.store["replacing"] and main.match_of(two)["title"] == "Damaged"
+
+        (d / "Damaged (2003) Bluray-1080p.mkv").unlink()               # deleted, but the search fails: said so, and listed
+        put(bytes(size))
+        main.sync_folder("movie", "movies/Damaged (2003)")
+        broken.add("command")
+        assert "search didn't start" in main.replace_title(body)["warning"]
+        assert "search didn't start" in main.jobs_status()["replacing"][0]["warning"]
+        main.replacing_forget(main.Forget(id=one))
+        assert not main.store["replacing"]
+    finally:
+        stop()
+        ur.urlopen = stubbed
+        main.store["settings"]["arrs"] = []
+
+
+def test_title_files():
+    """Any file in a title's folder can be deleted, and nothing outside it."""
+    from fastapi import HTTPException
+    if not main.index["items"]:
+        test_end_to_end()
+    d = main.MOVIES_DIR / "movies/Filed (2005)"
+    (d / "Subs").mkdir(parents=True)
+    for n in ("Filed (2005).mkv", "Filed (2005).en.srt", "RARBG.txt", ".hidden", "Subs/2_English.srt"):
+        (d / n).write_bytes(b"x")
+    outside = main.MOVIES_DIR / "outside.txt"
+    outside.write_text("keep")
+    (d / "link").symlink_to(outside)
+    (d / "linked folder").symlink_to(main.MOVIES_DIR / "movies/Heat (1995)")
+    main.sync_folder("movie", "movies/Filed (2005)")
+    one = "movie:movies/Filed (2005)/Filed (2005).mkv"
+    ls = lambda i=one: {f["path"]: f for f in main.get_title_files(i)["files"]}
+    assert set(ls()) == {"Filed (2005).mkv", "Filed (2005).en.srt", "RARBG.txt", ".hidden", "link", "Subs/2_English.srt"}, ls()
+    assert ls()["Filed (2005).mkv"]["kind"] == "main" and ls()["Subs/2_English.srt"]["kind"] == "subtitles"
+
+    def delete(path, i=one, **kw):
+        f = {**(ls(i).get(path) or {"size": 1, "modified": 1}), **kw}
+        return main.delete_title_file(main.DeleteFile(id=i, path=path, size=f["size"], modified=f["modified"]))["id"]
+
+    def refused(code, *a, **kw):
+        try:
+            delete(*a, **kw)
+            raise AssertionError(f"deleted {a}")
+        except HTTPException as e:
+            assert e.status_code == code, e.detail
+    for p in ("../../outside.txt", str(outside), "", ".", "Subs", "../Heat (1995)/poster.jpg", "linked folder/poster.jpg", "nope.txt"):
+        refused(404, p)
+    refused(409, "RARBG.txt", size=99)                                 # not the file that was listed
+    assert delete("RARBG.txt") == one and delete("Subs/2_English.srt") == one and delete(".hidden") == one
+    assert delete("link") == one and outside.read_text() == "keep"     # the link goes, what it points to stays
+    assert delete("Filed (2005).mkv") is None and one not in main.index["items"] and (d / "Filed (2005).en.srt").exists()
+
+    # Movies sharing a folder, and a loose movie next to other movies' folders: only their own files.
+    shared = main.MOVIES_DIR / "movies/Shared"
+    (shared / "Alien (1979).en.srt").write_bytes(b"x")
+    mine = ls("movie:movies/Shared/Alien (1979).mkv")
+    assert {"Alien (1979).mkv", "Alien (1979).en.srt"} <= set(mine) and not any(n.startswith("Aliens") for n in mine), mine
+    refused(404, "Aliens (1986).mkv", "movie:movies/Shared/Alien (1979).mkv")
+    loose = main.MOVIES_DIR / "movies/Loose (2006).mkv"
+    loose.write_bytes(b"x")
+    main.index["items"].update({x["id"]: x for x in library.scan_movies_in(loose.parent, main.MOVIES_DIR)})
+    assert set(ls("movie:movies/Loose (2006).mkv")) == {"Loose (2006).mkv"}
+    assert delete("Loose (2006).mkv", "movie:movies/Loose (2006).mkv") is None
+    outside.unlink()
+
+    show = "show:shows-horror/Chucky"
+    e = main.TV_DIR / "shows-horror/Chucky/Season 01/Chucky - S01E07 - x.mkv"
+    e.touch()
+    main.rescan_title(show)
+    n = len(main.get_item(show)["episodes"])
+    assert delete("Season 01/Chucky - S01E07 - x.mkv", show) == show and len(main.get_item(show)["episodes"]) == n - 1
+
+
 def test_own_images():
     """Images uploaded or linked by hand: JPEG/PNG kept as they are, other formats converted, junk refused."""
     import io
@@ -947,6 +1100,8 @@ if __name__ == "__main__":
     test_file_info()
     test_scan_title()
     test_arr_hook()
+    test_replace()
+    test_title_files()
     test_auto_fill()
     test_episode_titles()
     test_music()

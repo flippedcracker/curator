@@ -313,6 +313,7 @@ function renderFiles() {
   };
 }
 // ------------------------------------------------------------ every file in the folder, each can be deleted
+const TRASH = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1L5 6M10 11v6M14 11v6"/></svg>`;
 const FILE_KIND = {main: "The movie", video: "Video", audio: "Audio", subtitles: "Subtitles", image: "Image", metadata: "Metadata", other: "Other"};
 async function loadFiles() {
   const t = tp;
@@ -329,7 +330,7 @@ function renderFileList() {
     ${x.whole ? "" : `<p class="sub">Other titles share this folder, so only the files named after this one are listed.</p>`}
     <table class="tfiles"><thead><tr><th>File</th><th class="hide-sm">What</th><th>Size</th><th class="hide-sm">Changed</th><th></th></tr></thead><tbody>${x.files.slice(0, n).map((f, k) =>
       `<tr><td>${esc(f.path)}</td><td class="hide-sm"><span class="b ${f.kind === "main" ? "ok" : "info"}">${FILE_KIND[f.kind]}</span></td><td class="nowrap">${fmtSize(f.size)}</td>
-        <td class="sub nowrap hide-sm">${new Date(f.modified * 1000).toLocaleDateString()}</td><td><button class="tDel" data-k="${k}">Delete…</button></td></tr>`).join("")}</tbody></table>
+        <td class="sub nowrap hide-sm">${new Date(f.modified * 1000).toLocaleDateString()}</td><td><button class="tDel" data-k="${k}" title="Delete this file" aria-label="Delete ${esc(f.path)}">${TRASH}</button></td></tr>`).join("")}</tbody></table>
     ${x.files.length > n ? `<div class="more"><button id="tAllFiles">Show all ${x.files.length}</button></div>` : ""}`;
 }
 async function deleteFile(f) {
@@ -347,7 +348,8 @@ async function deleteFile(f) {
   if (tp === t && wf.openId === t.id && !wf.dirty) wfOpen(t.id);
 }
 $("#pFiles").addEventListener("click", e => {
-  if (e.target.classList.contains("tDel")) deleteFile(tp.files.files[+e.target.dataset.k]);
+  const del = e.target.closest(".tDel");       // the click may land on the icon inside
+  if (del) deleteFile(tp.files.files[+del.dataset.k]);
   else if (e.target.id === "tAllFiles") { tp.allFiles = true; renderFileList(); }
 });
 $("#titleView").addEventListener("click", async e => {

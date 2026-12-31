@@ -1182,6 +1182,57 @@ def test_replace_episodes():
         main.sync_folder("show", "shows-horror/Holey (2001)")
 
 
+def test_copies_on_other_disks():
+    """On Unraid a deleted file can reappear from another disk: identical copies go too, a different file stays."""
+    import tempfile as tf
+    from fastapi import HTTPException
+    from app import cleanup
+    if not main.index["items"]:
+        test_end_to_end()
+    real, disks = Path.unlink, {}
+    d = main.MOVIES_DIR / "movies/Double (1992)"
+
+    def unlink(self, missing_ok=False):
+        real(self, missing_ok=missing_ok)
+        if disks.get(self.name):
+            data, when = disks[self.name].pop(0)
+            self.write_bytes(data)
+            os.utime(self, (when, when))
+
+    def put(name, *others):
+        d.mkdir(exist_ok=True)
+        (d / name).write_bytes(b"same")
+        os.utime(d / name, (1_600_000_000, 1_600_000_000))
+        disks[name] = list(others)
+    same = (b"same", 1_600_000_000)
+    Path.unlink = unlink
+    try:
+        put("a.avi", same, same)
+        assert cleanup.unlink(d / "a.avi") is True and not (d / "a.avi").exists()
+        for other in ((b"other one", 1_600_000_000), (b"same", 1_500_000_000)):
+            put("a.avi", same, other)
+            assert cleanup.unlink(d / "a.avi") is False and (d / "a.avi").read_bytes() == other[0]
+        real(d / "a.avi")
+
+        put("Double-part1.avi", same)
+        put("Double-part2.avi", (b"other one", 1_600_000_000))
+        put("Double (1992).mkv")
+        main.sync_folder("movie", "movies/Double (1992)")
+        drop = lambda n: main.delete_title_file(main.DeleteFile(id=f"movie:movies/Double (1992)/{n}", path=n, size=4, modified=1_600_000_000))
+        assert drop("Double-part1.avi")["ok"] and not (d / "Double-part1.avi").exists()
+        try:
+            drop("Double-part2.avi")
+            raise AssertionError("didn't say that another file is there")
+        except HTTPException as e:
+            assert e.status_code == 409 and "another disk" in e.detail
+        assert (d / "Double-part2.avi").exists() and (d / "Double (1992).mkv").exists()
+    finally:
+        Path.unlink = real
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+        main.sync_folder("movie", "movies/Double (1992)")
+
+
 def test_cleanup():
     """Leftovers are listed by strict rules, and only what is listed and unchanged is ever deleted."""
     import tempfile as tf
@@ -1520,6 +1571,7 @@ if __name__ == "__main__":
     test_title_files()
     test_empty_episodes()
     test_replace_episodes()
+    test_copies_on_other_disks()
     test_cleanup()
     test_remove()
     test_auto_fill()

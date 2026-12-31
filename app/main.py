@@ -1453,13 +1453,20 @@ def remove_title(item_id: str, count: int, size: int, others: list, exclude: boo
             if folder.exists() and bins:      # deleting now would take the files from under it
                 problems.append(f"{bins[0]} is still moving the folder to its recycle bin")
             elif folder.exists():
-                shutil.rmtree(folder, ignore_errors=True)
+                for _ in range(40):           # again for copies on other disks, see cleanup.unlink
+                    before = sum(len(n) for _, _, n in os.walk(folder))
+                    shutil.rmtree(folder, ignore_errors=True)
+                    if not folder.exists() or not before:
+                        break
                 if folder.exists():
                     problems.append("some files couldn't be deleted")
         else:
             for f in p["files"]:
                 try:
-                    (folder / f["path"]).unlink(missing_ok=True)
+                    if not cleanup.unlink(folder / f["path"]):
+                        problems.append(f"another disk has a different {f['path']}, which was kept")
+                except FileNotFoundError:
+                    pass
                 except OSError as e:
                     problems.append(f"{f['path']} couldn't be deleted ({e.strerror or e})")
         arrs.refresh_soon()
@@ -1581,13 +1588,15 @@ def delete_title_file(body: DeleteFile):
     if (f["size"], f["modified"]) != (body.size, body.modified):
         raise HTTPException(409, "That file changed since it was listed, so it wasn't deleted")
     try:
-        (folder / f["path"]).unlink()
+        whole = cleanup.unlink(folder / f["path"])
     except OSError as e:
         raise HTTPException(500, f"Couldn't delete it: {e.strerror or e}")
     note(f"{it['name']}: {f['path']} deleted by hand", it["id"])
     ids, _, _ = sync_folder(it["kind"], Path(it["file"]).parent.as_posix() if it["kind"] == "movie" else it["file"])
     if it["id"] in ids and wf and it["kind"] == "movie":
         wf.sources(get_item(it["id"]), fresh=True)     # it may have been its subtitles
+    if not whole:
+        raise HTTPException(409, "It was deleted, but another disk has a different file with the same name, which now shows in its place")
     return {"ok": True, "id": it["id"] if it["id"] in ids else None}
 
 

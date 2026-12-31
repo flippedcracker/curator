@@ -109,6 +109,23 @@ def copies(items: list, tmdb_of) -> list:
     return sorted(out, key=lambda g: (g["kind"], g["name"].lower(), g["where"]))
 
 
+def unlink(f: Path) -> bool:
+    """Delete a file, including identical copies of it on other disks. Unraid shows a file that is on several disks as
+    one, and deleting it takes only the first away: the next then appears in its place. False when what appeared is a
+    different file (another size or date), which is left alone."""
+    st = f.lstat()
+    f.unlink()
+    for _ in range(40):                           # more than there are disks
+        try:
+            now = f.lstat()
+        except FileNotFoundError:
+            return True
+        if (now.st_size, int(now.st_mtime)) != (st.st_size, int(st.st_mtime)):
+            return False
+        f.unlink()
+    return not os.path.lexists(f)
+
+
 class Cleanup:
     def __init__(self, roots, skip, wanted, note):
         self.roots = roots                # () -> {kind: Path}
@@ -241,7 +258,7 @@ class Cleanup:
             if files is None or len(files) != was[2] or int(st.st_mtime) != was[1]:
                 return False
             for f in files:
-                f.unlink()
+                unlink(f)
             for d, _, _ in os.walk(p, topdown=False):
                 os.rmdir(d)                       # only ever removes an empty folder
             return True
@@ -251,7 +268,7 @@ class Cleanup:
             with open(p, "rb") as f:
                 if f.read(4) != APPLE:            # someone's own file with an odd name
                     return False
-        p.unlink()
+        unlink(p)
         return True
 
     def view(self, limit=300):

@@ -50,8 +50,6 @@
   /* Search and bulk buttons stay in view under the header while the list scrolls. */
   .controls { position: sticky; top: var(--hdr, 55px); z-index: 4; background: var(--bg); margin: -8px -20px 0; padding: 8px 20px 2px; }
   #libView thead th { position: sticky; top: calc(var(--hdr, 55px) + var(--ctl, 120px)); background: var(--bg); z-index: 3; }
-  /* Episode table in the details panel: heading sticks under the panel's own title bar. */
-  #drawer thead th { position: sticky; top: var(--dhead, 60px); background: var(--panel); z-index: 1; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
   .toolbar input[type=search] { width: 260px; }
   .counts { color: var(--dim); font-size: 13px; }
@@ -93,15 +91,51 @@
   .card .name { margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card .miss { font-size: 12px; color: var(--bad); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card .miss.ok { color: var(--ok); }
-  /* details drawer */
-  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100vw); background: var(--panel);
-            border-left: 1px solid var(--line); overflow-y: auto; transform: translateX(100%); transition: transform .18s ease; z-index: 10; }
-  #drawer.open { transform: none; box-shadow: -10px 0 40px #0008; }
-  #drawer .head { position: sticky; top: 0; background: var(--panel); padding: 14px 20px; border-bottom: 1px solid var(--line);
-                  display: flex; gap: 12px; align-items: flex-start; z-index: 2; }
-  #drawer .body { padding: 16px 20px 40px; }
-  #drawer h2 { margin: 0; font-size: 17px; }
-  #drawer h3 { font-size: 13px; color: var(--dim); text-transform: uppercase; letter-spacing: .6px; margin: 22px 0 8px; font-weight: 600; }
+  /* the page of one title */
+  a.btn { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 0 12px; height: 30px; display: inline-flex;
+          align-items: center; color: var(--text); text-decoration: none; font-size: 13px; white-space: nowrap; }
+  a.btn:hover { border-color: #4a515d; }
+  #tHero { position: relative; margin: -16px -20px 0; background: var(--panel); overflow: hidden; }
+  #tHero .back { position: absolute; inset: 0; background-size: cover; background-position: center 25%; }
+  #tHero .back::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #14161af2 0%, #14161acc 50%, #14161a80 100%), linear-gradient(0deg, #14161a 0%, #14161a00 45%); }
+  #tHero .in { position: relative; display: flex; gap: 24px; padding: 24px 20px; align-items: flex-end; min-height: 270px; }
+  #tHero .poster { width: 170px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; flex: none; box-shadow: 0 6px 30px #0009; background: var(--panel2); }
+  #tHero .poster.sq { aspect-ratio: 1; }
+  #tHero .txt { min-width: 0; display: grid; gap: 8px; justify-items: start; }
+  #tHero h2 { margin: 0; font-size: 28px; line-height: 1.15; }
+  #tHero .meta { display: flex; flex-wrap: wrap; color: #c5cad2; }
+  #tHero .meta span + span::before { content: "·"; margin: 0 8px; color: var(--dim); }
+  #tHero .rates { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: #c5cad2; }
+  #tHero .rates b { color: var(--accent); }
+  .path { overflow-wrap: anywhere; }
+  .alert { position: relative; background: #2c1c1b; border-top: 1px solid #5c2f2c; color: #f0b7b2; padding: 10px 20px; }
+  #tTabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 -20px 18px; padding: 0 14px; overflow-x: auto;
+           position: sticky; top: var(--hdr, 55px); background: var(--bg); z-index: 4; }
+  #tTabs a { padding: 11px 10px; color: var(--dim); text-decoration: none; border-bottom: 2px solid transparent; white-space: nowrap; }
+  #tTabs a.on { color: var(--text); border-color: var(--accent); }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 4px; vertical-align: 2px; }
+  .dot.no { background: var(--bad); } .dot.part { background: var(--warn); }
+  #tPanes h3 { font-size: 13px; color: var(--dim); text-transform: uppercase; letter-spacing: .6px; margin: 22px 0 10px; font-weight: 600; }
+  #tPanes .card2 h3:first-child { margin-top: 0; }
+  #tPanes .card2 p { margin: 0 0 8px; }
+  #pMatch, #pFiles { max-width: 860px; }
+  .cols { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 28px; align-items: start; }
+  .tagline { color: var(--dim); font-style: italic; margin: 0 0 8px; }
+  .plot { font-size: 15px; line-height: 1.6; max-width: 75ch; margin: 0 0 18px; }
+  .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 16px; margin: 0 0 12px; }
+  .facts dt { color: var(--dim); } .facts dd { margin: 0; overflow-wrap: anywhere; }
+  .cast { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 14px; }
+  .cast a { color: inherit; text-decoration: none; display: grid; gap: 2px; font-size: 13px; line-height: 1.3; align-content: start; }
+  .cast b { font-weight: 500; }
+  .cast img, .cast .none { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; background: var(--panel2); margin-bottom: 4px; }
+  .season { border: 1px solid var(--line); border-radius: var(--r); margin-bottom: 8px; background: var(--panel); }
+  .season summary { display: flex; gap: 12px; align-items: center; padding: 8px 12px; cursor: pointer; }
+  .season summary img { width: 30px; height: 45px; object-fit: cover; border-radius: 3px; }
+  .season .sbody { padding: 0 12px 10px; }
+  .eps tr.gone td { color: var(--dim); }
+  @media (max-width: 900px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 700px) { #tHero .in { align-items: flex-start; gap: 14px; } #tHero .poster { width: 96px; } #tHero h2 { font-size: 21px; }
+    .eps th:nth-child(n+4), .eps td:nth-child(n+4) { display: none; } }
   .art { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
   .art figure { margin: 0; text-align: center; font-size: 11px; color: var(--dim); }
   .art img, .art .none { display: block; border-radius: 4px; background: var(--panel2); margin-bottom: 4px; }
@@ -122,15 +156,14 @@
   .row-flex { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .log { font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); background: var(--bg); border-radius: 6px; padding: 8px 10px; max-height: 220px; overflow: auto; white-space: pre-wrap; }
   .eps td { padding: 3px 8px; font-size: 13px; }
-  /* Long file names wrap inside the panel instead of widening it (dotted names have no spaces to break at). */
+  /* Long file names wrap inside the table instead of widening it (dotted names have no spaces to break at). */
   .eps { width: 100%; table-layout: fixed; }
-  .eps th:nth-child(1), .eps td:nth-child(1) { width: 74px; }
-  .eps th:nth-child(3), .eps th:nth-child(4) { width: 52px; }
-  .eps th:nth-child(5), .eps th:nth-child(6) { width: 118px; }
+  .eps th:nth-child(1), .eps td:nth-child(1) { width: 58px; }
+  .eps th:nth-child(3) { width: 110px; } .eps th:nth-child(4), .eps th:nth-child(5) { width: 120px; } .eps th:nth-child(6) { width: 44px; }
   .eps td:nth-child(2) { overflow-wrap: anywhere; }
-  #drawer { overflow-x: hidden; }
-  #drawer .body { overflow-wrap: anywhere; }
   .close { margin-left: auto; font-size: 20px; padding: 0; width: var(--ctl-h); flex: none; }
+  .arr { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; margin-bottom: 8px; display: grid; gap: 8px; grid-template-columns: 1fr 1fr; }
+  .arr > .row-flex { grid-column: 1 / -1; }
   .settings { max-width: 640px; display: grid; gap: 18px; }
   .settings label { display: grid; gap: 4px; }
   .settings label.row-flex { display: flex; }
@@ -223,6 +256,7 @@
   .wfhint button { height: 28px; }
   #wfScenesCard h3 + p { margin-top: 0; }
   progress { width: 140px; height: 8px; vertical-align: middle; accent-color: var(--accent); }
+  @media (max-width: 700px) { header nav { overflow-x: auto; max-width: 100%; } #wfMovie .card2 { overflow-x: auto; } .wf-cards { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 700px) { .hide-sm { display: none; } .toolbar input[type=search] { width: 100%; } }
 </style>
 </head>
@@ -268,6 +302,10 @@
         <option value="broken">Broken files</option>
         <option value="empty" data-movie>Damaged movie file</option>
         <option value="length" data-video>Wrong length</option>
+        <option value="noarr" data-movie>Not in Radarr</option>
+        <option value="noarr" data-show>Not in Sonarr</option>
+        <option value="filtered" data-movie>Has a content filter</option>
+        <option value="unfiltered" data-movie>No content filter</option>
         <option value="complete">Complete</option>
         <option value="error">Errors</option>
       </select>
@@ -339,12 +377,17 @@
       </table>
       <div class="more" id="wfMore" hidden><button id="wfMoreBtn">Show more</button></div>
     </div>
-    <div id="wfMovie" hidden>
-      <div class="wf-head">
-        <button id="wfBack">← All movies</button>
-        <div><h2 id="wfTitle"></h2><div class="sub" id="wfFile"></div></div>
-        <span id="wfState"></span>
-      </div>
+  </section>
+
+  <section id="titleView" hidden>
+    <div id="tHero"></div>
+    <nav id="tTabs" aria-label="Sections"></nav>
+    <div id="tPanes">
+      <div id="pOverview" data-s="overview"></div>
+      <div id="pEpisodes" data-s="episodes" hidden></div>
+      <div id="pFilter" data-s="filter" hidden>
+      <div id="wfMovie">
+        <div class="wf-head"><span id="wfState"></span></div>
       <div class="wf-cards">
         <div class="card2" id="wfSubsCard"></div>
         <div class="card2" id="wfWordsCard"></div>
@@ -354,6 +397,11 @@
       <div class="card2" id="wfPubCard"></div>
       <div class="card2" id="wfEditCard"></div>
       <audio id="wfAudio" preload="none"></audio>
+    </div>
+      </div>
+      <div id="pArt" data-s="art" hidden></div>
+      <div id="pFiles" data-s="files" hidden></div>
+      <div id="pMatch" data-s="match" hidden></div>
     </div>
   </section>
 
@@ -371,6 +419,12 @@
         <input type="text" id="sLang" placeholder="en-US">
         <span class="help">Used for titles, plots and which posters and logos are preferred.</span>
       </label>
+      <h3 style="margin:8px 0 -6px">Radarr and Sonarr</h3>
+      <div>
+        <p class="help" style="margin:0 0 8px">Each title's page then shows its status there and links to it. Curator only reads from them. The API key is under Settings → General in each one.</p>
+        <div id="sArrs"></div>
+        <div class="row-flex"><button id="sArrR">Add a Radarr</button><button id="sArrS">Add a Sonarr</button></div>
+      </div>
       <h3 style="margin:8px 0 -6px">Music</h3>
       <label>fanart.tv API key
         <input type="password" id="sFanart" placeholder="Personal API key" autocomplete="off">
@@ -383,7 +437,7 @@
       <label>Lidarr API key
         <input type="password" id="sLidarrKey" placeholder="Lidarr → Settings → General → API Key" autocomplete="off">
       </label>
-      <h3 style="margin:8px 0 -6px">Word filter</h3>
+      <h3 style="margin:8px 0 -6px">Content filter</h3>
       <label>Speech model
         <select id="sWfModel"></select>
         <span class="help">Re-hears each subtitle line with a listed word. Small is a little more accurate and about 4× slower: on an older server, base takes about 7 s a line, small about 26 s. Downloaded on first use.</span>
@@ -393,7 +447,7 @@
       </label>
       <label>Bazarr address
         <input type="text" id="sBzUrl" placeholder="http://192.168.1.10:6767">
-        <span class="help">Optional. Lets the Word filter ask Bazarr to find subtitles for a movie that has none.</span>
+        <span class="help">Optional. Lets the content filter ask Bazarr to find subtitles for a movie that has none.</span>
       </label>
       <label>Bazarr API key
         <input type="password" id="sBzKey" placeholder="Bazarr → Settings → General → API Key" autocomplete="off">
@@ -439,16 +493,6 @@
   <span>This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.</span>
 </footer>
 
-<aside id="drawer" aria-hidden="true">
-  <div class="head">
-    <div>
-      <h2 id="dTitle"></h2>
-      <div class="sub" id="dSub"></div>
-    </div>
-    <button class="close" id="dClose" aria-label="Close">×</button>
-  </div>
-  <div class="body" id="dBody"></div>
-</aside>
 <div id="viewer" hidden>
   <div class="bar">
     <span class="what" id="vWhat"></span><span class="sub" id="vInfo"></span>
@@ -507,8 +551,10 @@ function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.ad
 // ------------------------------------------------------------ library
 async function loadLibrary() {
   lib = await api("/api/library");
-  $("#keyBanner").hidden = lib.has_key || tab === "artist";
-  $("#fanartBanner").hidden = lib.has_fanart_key || tab !== "artist";
+  if (!$("#libView").hidden) {
+    $("#keyBanner").hidden = lib.has_key || tab === "artist";
+    $("#fanartBanner").hidden = lib.has_fanart_key || tab !== "artist";
+  }
   renderCats(); render();
 }
 function itemsOfTab() { return lib.items.filter(i => i.kind === tab); }
@@ -533,6 +579,9 @@ function matches(i) {
     case "broken": return i.broken_count > 0;
     case "empty": return i.empty > 0;
     case "length": return i.length_issues > 0;
+    case "noarr": return i.arr === false;
+    case "filtered": return !!i.filter?.has_filter;
+    case "unfiltered": return !!i.filter && !i.filter.has_filter;
     case "complete": return m.length === 0;
     case "error": return !!i.match?.error;
   }
@@ -556,6 +605,8 @@ function filesCell(i) {
   }
   if (i.broken_count) s += ` <span class="b no" title="Files that exist but aren't valid images or are empty">${i.broken_count} broken</span>`;
   if (i.empty) s += ` <span class="b no" title="Parts of the movie file were never written. It needs downloading again.">${i.empty}% empty</span>`;
+  if (i.filter?.has_filter) s += ` <span class="b info" title="This movie has a content filter for Rivulet">Filter</span>`;
+  if (i.arr === false) s += ` <span class="b info">Not in ${i.kind === "movie" ? "Radarr" : "Sonarr"}</span>`;
   if (i.length_issues) s += ` <span class="b part" title="Files much shorter or longer than TMDB's runtime, or unreadable">${i.length_issues} wrong length</span>`;
   return s;
 }
@@ -636,7 +687,7 @@ $("#rows").addEventListener("click", e => {
     e.target.checked ? selected.add(id) : selected.delete(id);
     tr.classList.toggle("sel", e.target.checked); updateBulk(); return;
   }
-  openItem(id, true);
+  goTitle(id);
 });
 $("#grid").addEventListener("click", e => {
   const c = e.target.closest(".card"); if (!c) return;
@@ -645,7 +696,7 @@ $("#grid").addEventListener("click", e => {
     e.target.checked ? selected.add(id) : selected.delete(id);
     c.classList.toggle("sel", e.target.checked); updateBulk(); return;
   }
-  openItem(id, true);
+  goTitle(id);
 });
 $("#counts").addEventListener("click", e => {
   const b = e.target.closest("button[data-show]"); if (!b) return;
@@ -703,142 +754,13 @@ $("#stopBtn").onclick = async () => {
 };
 $("#scanBtn").onclick = async () => { await api("/api/scan", {method: "POST"}); toast("Rescanning…"); setTimeout(poll, 800); };
 
-// ------------------------------------------------------------ details
-function artFig(id, kind, cls, label, has, v) {
-  const img = has ? `<img loading="lazy" src="/api/art?id=${encodeURIComponent(id)}&kind=${kind}&w=${cls === "f" ? 520 : 300}&v=${v}" alt="" onerror="this.outerHTML='<div class=none>none</div>'">` : `<div class="none">none</div>`;
-  return `<figure class="${cls}" data-kind="${kind}" title="Click to view or replace">${img}${esc(label)}</figure>`;
-}
-async function openItem(id, fresh = false) {
-  openId = id;
-  const i = await api("/api/item?id=" + encodeURIComponent(id) + (fresh ? "&fresh=1" : ""));
-  if (fresh) {  // the re-read may have changed this row's badges
-    const at = lib.items.findIndex(x => x.id === id);
-    if (at >= 0) { lib.items[at] = {...lib.items[at], has: i.has, missing: i.missing, broken_count: i.broken_count}; render(); }
-  }
-  if (openId !== id) return;
-  $("#dTitle").textContent = i.name;
-  const music = i.kind === "artist";
-  $("#dSub").textContent = `${{movie: "Movie", show: "TV show", artist: "Artist"}[i.kind]} · ${i.file}`;
-  const v = i.match?.written_at || 0, m = i.match;
-  let h = music
-    ? (i.various ? `<p class="sub">Albums by various artists: only album covers apply here.</p>`
-       : `<div class="art">${artFig(id, "poster", "sq", "Artist photo", i.has.poster, v)}${artFig(id, "fanart", "f", "Fanart", i.has.fanart, v)}${artFig(id, "logo", "l", "Logo", i.has.logo, v)}</div>`)
-    : `<div class="art">${artFig(id, "poster", "p", "Poster", i.has.poster, v)}${artFig(id, "fanart", "f", "Fanart", i.has.fanart, v)}${artFig(id, "logo", "l", "Clear logo", i.has.logo, v)}</div>`;
-  if (music && i.albums.length) {
-    h += `<h3>Albums · ${i.has.covers} of ${i.albums.length} with a cover</h3><div class="art">` +
-      i.albums.map((a, n) => artFig(id, "album" + n, "a", a.name, a.has_cover, v)).join("") + `</div>`;
-    if (i.loose_tracks) h += `<p class="sub">${i.loose_tracks} track(s) sit directly in the artist folder, outside any album.</p>`;
-  }
-  if (i.kind === "show" && i.seasons.length) {
-    h += `<h3>Season posters</h3><div class="art">` + i.seasons.map(s => artFig(id, "season" + s, "s", s === 0 ? "Specials" : "Season " + s, true, v)).join("") + `</div>`;
-  }
-  h += `<h3>Match</h3>`;
-  if (i.queued) h += `<p class="sub">${i.queued === "working" ? "Working on it now…" : "Queued."}</p>`;
-  if (m?.mbid) {
-    h += `<p>${esc(m.title)} · <a href="https://musicbrainz.org/artist/${esc(m.mbid)}" target="_blank" rel="noopener">MusicBrainz</a>
-          <span class="sub">${m.state === "picked" ? "· picked by hand" : ""}</span></p>`;
-  } else if (m?.tmdb_id) {
-    const url = `https://www.themoviedb.org/${i.kind === "movie" ? "movie" : "tv"}/${m.tmdb_id}`;
-    h += `<p>${esc(m.title)}${m.year ? ` (${m.year})` : ""} · <a href="${url}" target="_blank" rel="noopener">TMDB ${m.tmdb_id}</a>
-          <span class="sub">${m.state === "picked" ? "· picked by hand" : ""}</span></p>`;
-  } else if (m?.state === "review") {
-    h += `<p class="state-review">${music ? "MusicBrainz" : "TMDB"} had more than one likely answer. Pick the right one:</p>`;
-  } else {
-    h += `<p class="sub">Not matched yet. Curator guesses “${esc(i.guess_title)}${i.guess_year ? ` (${i.guess_year})` : ""}”${Object.keys(i.ids).length ? ` and found ids: ${esc(Object.entries(i.ids).map(([k, x]) => k + " " + x).join(", "))}` : ""}.</p>`;
-  }
-  if (m?.error) h += `<p class="state-error">${esc(m.error)}</p>`;
-  const cands = i.candidates || [];
-  if (cands.length && !(m?.ref && m.state !== "review")) h += `<div class="cands">${cands.map(c => candHtml(c, m)).join("")}</div>`;
-  h += `<div class="row-flex" style="margin-top:10px">
-          <input type="search" id="sq" placeholder="Search ${music ? "MusicBrainz" : "TMDB"}" value="${esc(i.guess_title)}" style="flex:1;min-width:180px">
-          <input type="text" id="sy" placeholder="Year" value="${i.guess_year || ""}" style="width:72px" ${music ? "hidden" : ""}>
-          <button id="sgo">Search</button></div><div class="cands" id="sres" style="margin-top:8px"></div>`;
-  if (i.kind === "movie") h += `<h3>Word filter</h3><div class="row-flex"><button id="dWf">Open in Word filter</button>
-          <span class="sub">Mute listed words with a filter file for Rivulet.</span></div>`;
-  h += `<h3>Files</h3><div class="row-flex">
-          <button class="primary" id="dWrite">Write missing files</button>
-          <button id="dReplace">Replace all files</button>
-          ${i.kind === "show" ? `<button id="dIntros">${i.intro_count || i.credits_count ? "Detect intros & credits again" : "Detect intros & credits"}</button>` : ""}
-          ${m ? `<button class="link" id="dUnmatch">Forget match</button>` : ""}</div>`;
-  h += `<p class="sub" style="margin-top:8px">Missing: ${i.missing.length ? esc(i.missing.join(", ")) : "nothing"}</p>`;
-  if (i.broken?.length) {
-    h += `<p class="state-error" style="margin-bottom:4px">${i.broken.length} file(s) here aren't valid: empty, or not image data. “Write missing files” replaces them.</p>
-          <div class="log">${i.broken.map(b => esc(b.split("/").slice(-2).join("/"))).join("\n")}</div>`;
-  }
-  if (i.kind === "movie") {
-    h += i.empty ? `<p class="state-error">About ${i.empty}% of this movie file is empty: the data was never written, so playback stops and skipping hangs. It can't be repaired. Delete it and download it again.</p>`
-      : `<p class="sub">Empty-file check: ${i.empty === 0 ? "no empty parts found" : "not done yet (it runs after each library scan)"}.</p>`;
-  }
-  if (i.lengths) {
-    const L = i.lengths, what = {short: "too short", long: "too long", unreadable: "can't be read"};
-    if (!L.checked) h += `<p class="sub">Length check: ${m?.tmdb_id ? "not done yet (it runs after each library scan)" : "needs a TMDB match"}.</p>`;
-    else if (!L.issues.length) h += `<p class="sub">Length check: every file is about as long as TMDB says.</p>`;
-    else h += `<p class="state-review" style="margin-bottom:4px">${L.issues.length} file(s) don't match TMDB's runtime:</p><div class="log">` +
-      L.issues.map(x => `${esc(x.path.split("/").pop())}\n  ${what[x.problem]}: ${x.actual ? fmtT(x.actual) : "?"}` +
-        (x.expected ? ` (TMDB: ${fmtT(x.expected)})` : "")).join("\n") + `</div>`;
-  }
-  if (i.log?.length) {
-    h += `<div class="log">${i.log.map(l => `${new Date(l.t * 1000).toLocaleString()}\n  ${l.lines.map(esc).join("\n  ")}`).join("\n\n")}</div>`;
-  }
-  if (i.kind === "show") {
-    const mark = (r, pending) => r?.start != null ? `${fmtT(r.start)}–${fmtT(r.end)} <span class="sub">${esc(r.source)}</span>`
-      : pending ? `<span class="sub">working…</span>` : r ? `<span class="sub">none found</span>` : "–";
-    h += `<h3>Episodes · ${i.intro_count} with an intro · ${i.credits_count} with credits · ${i.episodes.length} in all</h3>
-      <table class="eps"><thead><tr><th>Ep</th><th>File</th><th>NFO</th><th>Thumb</th><th>Intro</th><th>Credits</th></tr></thead><tbody>` +
-      i.episodes.map(e => `<tr><td>S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}${e.episode_end ? "-" + String(e.episode_end).padStart(2, "0") : ""}</td>
-        <td class="sub">${esc(e.path.split("/").pop())}</td><td>${e.has_nfo ? "✓" : "–"}</td><td>${e.has_thumb ? "✓" : "–"}</td>
-        <td>${mark(e.intro, e.intro_pending)}</td><td>${mark(e.intro?.credits, e.intro_pending)}</td></tr>`).join("") +
-      `</tbody></table>`;
-  }
-  $("#dBody").innerHTML = h;
-  $("#drawer").classList.add("open"); $("#drawer").setAttribute("aria-hidden", "false");
-  const doSearch = async () => {
-    $("#sres").innerHTML = `<span class="sub">Searching…</span>`;
-    try {
-      const yr = $("#sy").value.trim();
-      const r = await api(`/api/search?kind=${i.kind}&q=${encodeURIComponent($("#sq").value)}${yr ? "&year=" + yr : ""}`);
-      $("#sres").innerHTML = r.results.map(c => candHtml(c, m)).join("") || `<span class="sub">No results.</span>`;
-    } catch (err) { $("#sres").innerHTML = `<span class="state-error">${esc(err.message)}</span>`; }
-  };
-  $("#dBody").querySelectorAll(".art figure").forEach(f => f.onclick = () => openViewer(i, f.dataset.kind));
-  $("#sgo").onclick = doSearch;
-  $("#sq").onkeydown = e => { if (e.key === "Enter") doSearch(); };
-  $("#dBody").querySelectorAll(".cands").forEach(el => el.onclick = async e => {
-    const b = e.target.closest("button[data-pick]"); if (!b) return;
-    try {
-      await api("/api/pick", {method: "POST", body: music ? {id, ref: b.dataset.pick} : {id, tmdb_id: +b.dataset.pick}});
-    } catch (err) { toast(err.message); return; }
-    toast("Match saved"); await loadLibrary(); openItem(id);
-  });
-  $("#dWrite").onclick = async () => { await api("/api/write", {method: "POST", body: {ids: [id]}}); toast("Queued"); poll(); setTimeout(() => openItem(id), 300); };
-  $("#dReplace").onclick = async () => {
-    if (!confirm("Replace this item's .nfo files and artwork?")) return;
-    await api("/api/write", {method: "POST", body: {ids: [id], replace: true}}); toast("Queued"); poll(); setTimeout(() => openItem(id), 300);
-  };
-  if ($("#dIntros")) $("#dIntros").onclick = async () => { const r = await api("/api/intros", {method: "POST", body: {ids: [id], force: i.intro_count > 0}}); toast(`${r.seasons} season(s) queued`); poll(); setTimeout(() => openItem(id), 500); };
-  if ($("#dWf")) $("#dWf").onclick = () => { closeDrawer(); wf.openId = id; setTab("wf"); };
-  if ($("#dUnmatch")) $("#dUnmatch").onclick = async () => { await api("/api/unmatch", {method: "POST", body: {ids: [id]}}); await loadLibrary(); openItem(id); };
-}
-function candHtml(c, m) {
-  const cur = m?.ref === c.id;
-  return `<div class="cand ${cur ? "cur" : ""}">${c.poster ? `<img src="${esc(c.poster)}" alt="" loading="lazy">` : `<img alt="">`}
-    <div style="flex:1"><div class="name">${esc(c.title)}${c.year ? ` (${c.year})` : ""}${c.score != null ? ` <span class="sub">· score ${c.score}</span>` : ""}</div>
-    ${c.original_title && c.original_title !== c.title ? `<div class="sub">${esc(c.original_title)}</div>` : ""}<div class="ov">${esc(c.overview)}</div></div>
-    <button data-pick="${esc(c.id)}" ${cur ? "disabled" : ""}>${cur ? "Current" : "Use this"}</button></div>`;
-}
-function closeDrawer() { openId = null; $("#drawer").classList.remove("open"); $("#drawer").setAttribute("aria-hidden", "true"); }
-$("#dClose").onclick = closeDrawer;
-document.addEventListener("keydown", e => {
-  if (!$("#viewer").hidden) {
-    if (e.key === "Escape") closeViewer();
-    else if (e.key === "ArrowLeft" && document.activeElement.tagName !== "INPUT") step(-1);
-    else if (e.key === "ArrowRight" && document.activeElement.tagName !== "INPUT") step(1);
-    return;
-  }
-  if (e.key === "Escape") closeDrawer();
-});
-
 // ------------------------------------------------------------ image viewer
+document.addEventListener("keydown", e => {
+  if ($("#viewer").hidden) return;
+  if (e.key === "Escape") closeViewer();
+  else if (e.key === "ArrowLeft" && document.activeElement.tagName !== "INPUT") step(-1);
+  else if (e.key === "ArrowRight" && document.activeElement.tagName !== "INPUT") step(1);
+});
 const KIND_LABEL = (k, item = vw?.item) => {
   if (item?.kind === "artist") {
     if (k.startsWith("album")) return `Cover of “${item.albums[+k.slice(5)]?.name ?? "?"}”`;
@@ -987,32 +909,33 @@ $("#vClose").onclick = closeViewer;
 $("#vStage").addEventListener("click", e => { if (e.target.id === "vStage") closeViewer(); });
 
 // ------------------------------------------------------------ tabs
-function setTab(t) {
-  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+// t: the tab to show, or null for a title's page, which belongs to the tab "of".
+function setTab(t, of = t) {
+  document.querySelectorAll("header nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === of));
   const isLib = t === "movie" || t === "show" || t === "artist";
+  $("#titleView").hidden = t !== null;
   $("#libView").hidden = !isLib;
   $("#activityView").hidden = t !== "activity";
   $("#settingsView").hidden = t !== "settings";
   $("#wfView").hidden = t !== "wf";
-  $("#scanBtn").hidden = t === "wf";
+  $("#keyBanner").hidden = lib.has_key || !(t === "movie" || t === "show");
+  $("#fanartBanner").hidden = lib.has_fanart_key || t !== "artist";
   if (t === "wf") wfShow();
-  if (isLib) { if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } } renderCats(); render(); }
   if (isLib) {
+    if (tab !== t) { tab = t; selected.clear(); $("#cat").value = ""; limit = 300; if ($("#q").value.trim()) { findHits = null; runFind(); } }
     document.querySelectorAll("#filter option[data-video]").forEach(o => o.hidden = t === "artist");
     document.querySelectorAll("#filter option[data-music]").forEach(o => o.hidden = t !== "artist");
     document.querySelectorAll("#filter option[data-movie]").forEach(o => o.hidden = t !== "movie");
-    const sel = $("#filter").selectedOptions[0];
-    if (sel?.hidden) { $("#filter").value = ""; render(); }
-    $("#keyBanner").hidden = lib.has_key || t === "artist";
-    $("#fanartBanner").hidden = lib.has_fanart_key || t !== "artist";
+    document.querySelectorAll("#filter option[data-show]").forEach(o => o.hidden = t !== "show");
+    if ($("#filter").selectedOptions[0]?.hidden) $("#filter").value = "";
     $("#bIntros").hidden = t !== "show";
+    renderCats(); render();
   }
   if (t === "settings") loadSettings();
   if (t === "activity") poll();
-  history.replaceState(null, "", "#" + t);
 }
-document.querySelectorAll("nav button").forEach(b => b.onclick = () => setTab(b.dataset.tab));
-document.querySelectorAll("[data-goto]").forEach(b => b.onclick = () => setTab(b.dataset.goto));
+document.querySelectorAll("header nav button").forEach(b => b.onclick = () => { location.hash = b.dataset.tab; });
+document.querySelectorAll("[data-goto]").forEach(b => b.onclick = () => { location.hash = b.dataset.goto; });
 
 // ------------------------------------------------------------ status
 let pollTimer = null, wasBusy = false;
@@ -1033,15 +956,29 @@ async function poll() {
   const stamp = `${s.done}|${s.scanning}|${s.current}|${s.activity[0]?.t}`;
   if (stamp !== lastStamp) {
     lastStamp = stamp;
-    if (!s.scanning || wasBusy) { await loadLibrary(); if (openId && !$("#dBody").contains(document.activeElement)) openItem(openId); }
+    if (!s.scanning || wasBusy) { await loadLibrary(); if (openId) openItem(openId); }
   }
   wasBusy = !!busy;
   pollTimer = setTimeout(poll, busy ? 2000 : 15000);
 }
 
 // ------------------------------------------------------------ settings
+function arrRow(x) {
+  const n = x.type === "radarr" ? "Radarr" : "Sonarr";
+  $("#sArrs").insertAdjacentHTML("beforeend", `<div class="arr" data-id="${esc(x.id || "")}" data-type="${x.type}">
+    <div class="row-flex"><b>${n}</b>${x.error ? `<span class="state-error">${esc(x.error)}</span>` : x.count != null ? `<span class="b ok">Connected · ${x.count} ${x.type === "radarr" ? "movies" : "series"}</span>` : ""}
+      <span class="spacer"></span><button class="link arrRm">Remove</button></div>
+    <label>Name<input type="text" class="aName" value="${esc(x.name || "")}" placeholder="${n}"></label>
+    <label>Address<input type="text" class="aUrl" value="${esc(x.url || "")}" placeholder="http://192.168.1.10:${x.type === "radarr" ? 7878 : 8989}"></label>
+    <label>API key<input type="password" class="aKey" autocomplete="off" placeholder="${x.key_set ? "Saved. Type to replace." : "Settings → General → API Key"}"></label>
+    <label>Address for links<input type="text" class="aLink" value="${esc(x.link || "")}" placeholder="Same as the address" title="Only if you open it in your browser at another address, such as https://${x.type}.example.com"></label></div>`);
+}
+$("#sArrR").onclick = () => arrRow({type: "radarr"});
+$("#sArrS").onclick = () => arrRow({type: "sonarr"});
+$("#sArrs").addEventListener("click", e => { if (e.target.classList.contains("arrRm")) e.target.closest(".arr").remove(); });
 async function loadSettings() {
   const s = await api("/api/settings");
+  $("#sArrs").innerHTML = ""; s.arrs.forEach(arrRow);
   $("#sKey").value = "";
   $("#sKey").placeholder = s.tmdb_key_set ? `Saved (${s.tmdb_key_hint})${s.tmdb_key_from_env ? " from TMDB_API_KEY" : ""}. Type to replace.` : "API key (v3) or API Read Access Token";
   $("#sLang").value = s.language || "";
@@ -1071,6 +1008,8 @@ $("#sSave").onclick = async () => {
   const th = parseInt($("#sWfThreads").value, 10);
   if (!Number.isNaN(th)) body.wf_threads = th;
   body.bazarr_url = $("#sBzUrl").value.trim();
+  body.arrs = [...document.querySelectorAll("#sArrs .arr")].map(r => ({id: r.dataset.id, type: r.dataset.type, name: r.querySelector(".aName").value,
+    url: r.querySelector(".aUrl").value, key: r.querySelector(".aKey").value, link: r.querySelector(".aLink").value}));
   if ($("#sBzKey").value.trim()) body.bazarr_key = $("#sBzKey").value.trim();
   try { await api("/api/settings", {method: "POST", body}); toast("Saved"); loadSettings(); loadLibrary(); }
   catch (e) { toast(e.message); }
@@ -1085,13 +1024,8 @@ new ResizeObserver(() => {
   document.documentElement.style.setProperty("--hdr", $("header").offsetHeight + "px");
   document.documentElement.style.setProperty("--ctl", $("#controls").offsetHeight + "px");
 }).observe(document.body);
-new ResizeObserver(() => {
-  document.documentElement.style.setProperty("--dhead", $("#drawer .head").offsetHeight + "px");
-}).observe($("#drawer .head"));
-
-const start = (location.hash || "#movie").slice(1);
-loadLibrary().then(() => { setTab(["movie", "show", "artist", "wf", "activity", "settings"].includes(start) ? start : "movie"); poll(); });
 </script>
 <script src="/wordfilter.js"></script>
+<script src="/title.js"></script>
 </body>
 </html>

@@ -16,7 +16,10 @@ tmp = Path(tempfile.mkdtemp(prefix="curator-test-"))
 os.environ.update(MOVIES_DIR=str(tmp / "movies"), TV_DIR=str(tmp / "tv"), MUSIC_DIR=str(tmp / "music"),
                   DATA_DIR=str(tmp / "data"), CACHE_DIR=str(tmp / "cache"), TMDB_API_KEY="test")
 
+sys.path.insert(0, str(ROOT / "tests"))
 from app import main, writer, library  # noqa: E402
+
+REAL_URLOPEN = writer.urllib.request.urlopen
 
 IMAGES = {"posters": [{"file_path": "/p_de.jpg", "iso_639_1": "de", "vote_average": 9},
                       {"file_path": "/p_en.jpg", "iso_639_1": "en", "vote_average": 5}],
@@ -669,6 +672,123 @@ def test_empty_files():
         f.write_bytes(before)
 
 
+def test_arr():
+    """Radarr and Sonarr entries are found by folder, then by id; keys stay private and only go where they belong."""
+    import time as t
+    import urllib.request as ur
+    from fastapi import HTTPException
+    import fake_arr
+    from app import arr
+    if not main.index["items"]:
+        test_end_to_end()
+    heat = main.get_item("movie:movies/Heat (1995)/Heat (1995) Bluray-1080p.mkv")
+    alien = main.get_item("movie:movies/Shared/Alien (1979).mkv")
+    chucky = main.get_item("show:shows-horror/Chucky")
+    main.set_match(heat["id"], tmdb_id=949, state="matched")
+    main.set_match(chucky["id"], tmdb_id=1399, state="matched")
+    hd = [fake_arr.movie(1, "/movies/Heat (1995)", 949), fake_arr.movie(2, "/movies/Alien (1979)", 348)]
+    uhd = [fake_arr.movie(7, "/data/movies-uhd/Heat (1995)", 949, monitored=False)]
+    series = {"id": 3, "title": "Chucky", "titleSlug": "chucky", "path": "/tv/shows-horror/Chucky", "tvdbId": 385548, "monitored": True,
+              "qualityProfileId": 4, "ratings": {"value": 7.7}, "seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 3, "episodeCount": 4, "totalEpisodeCount": 5}}],
+              "statistics": {"episodeFileCount": 3, "episodeCount": 4, "totalEpisodeCount": 5, "sizeOnDisk": 5}}
+    eps = [{"seasonNumber": 1, "episodeNumber": n, "title": f"Title {n}", "airDate": d, "airDateUtc": d + "T01:00:00Z", "monitored": True, "hasFile": n < 4}
+           for n, d in ((1, "2021-10-12"), (2, "2021-10-19"), (3, "2021-10-26"), (4, "2021-11-02"), (5, "2999-01-01"))]
+    queue = [{"title": "Heat.2160p", "size": 100, "sizeleft": 25, "status": "downloading", "timeleft": "00:10:00"}]
+    status = lambda n: {"system/status": {"appName": n}, "qualityprofile": fake_arr.PROFILES}
+    stubbed, ur.urlopen = ur.urlopen, REAL_URLOPEN
+    servers = [fake_arr.start({**status("Radarr"), "movie": hd, "movie/1": hd[0], "movie/2": hd[1], "queue/details": queue}),
+               fake_arr.start({**status("Radarr"), "movie": uhd, "movie/7": uhd[0], "queue/details": []}),
+               fake_arr.start({**status("Sonarr"), "series": [series], "series/3": series, "queue/details": [], "episode": eps})]
+    (a, seen_a, _), (b, _, _), (c, _, _) = servers
+    try:
+        def save(rows):
+            return main.post_settings(main.SettingsIn(arrs=rows))
+        for bad in ({"type": "radarr", "url": "file:///etc/passwd", "key": "k"}, {"type": "radarr", "url": a, "key": ""}, {"type": "other", "url": a, "key": "k"}):
+            try:
+                save([bad])
+                raise AssertionError(f"accepted {bad}")
+            except HTTPException as e:
+                assert e.status_code == 400 and not main.store["settings"]["arrs"]
+        try:
+            save([{"type": "sonarr", "url": a, "key": fake_arr.KEY}])
+            raise AssertionError("took Radarr for Sonarr")
+        except HTTPException as e:
+            assert "is Radarr, not Sonarr" in e.detail, e.detail
+        view = save([{"type": "radarr", "name": "Radarr", "url": a + "/", "key": fake_arr.KEY, "link": "https://radarr.example.com"},
+                     {"type": "radarr", "name": "Radarr UHD", "url": b, "key": fake_arr.KEY},
+                     {"type": "sonarr", "url": c, "key": fake_arr.KEY}])
+        assert fake_arr.KEY not in str(view) and all(x["key_set"] for x in view["arrs"])
+        # A key left empty is kept for the same address, and never sent to a new one.
+        rows = [{**x, "key": ""} for x in view["arrs"]]
+        save(rows)
+        assert all(x["key"] == fake_arr.KEY for x in main.store["settings"]["arrs"])
+        try:
+            save([{**rows[0], "url": "http://127.0.0.1:9"}])
+            raise AssertionError("kept the key for another address")
+        except HTTPException as e:
+            assert "API key" in e.detail
+        for _ in range(100):
+            if not main.arrs.refreshing:
+                break
+            t.sleep(0.02)
+        main.arrs.refresh()
+
+        r = main.title_arr(heat["id"])["entries"]
+        assert [(e["server"], e["same_folder"]) for e in r] == [("Radarr", True), ("Radarr UHD", False)], r
+        assert r[0]["url"] == "https://radarr.example.com/movie/949" and r[0]["quality"] == "Bluray-1080p" and r[0]["profile"] == "HD-1080p"
+        assert r[0]["ratings"] == [["IMDb", "8.3"], ["Rotten Tomatoes", "83%"]] and r[0]["queue"][0]["percent"] == 75
+        assert r[1]["monitored"] is False and fake_arr.KEY not in str(r)
+        assert main.view(heat)["arr"] is True and main.view(alien)["arr"] is False       # shares its folder and has no id yet
+        main.set_match(alien["id"], tmdb_id=348)
+        assert main.view(alien)["arr"] is True
+        main.store["matches"].pop(alien["id"])
+
+        r = main.title_arr(chucky["id"])["entries"][0]
+        assert r["url"] == c + "/series/chucky" and (r["files"], r["wanted"]) == (3, 4)
+        season = main.title_season(chucky["id"], 1)["episodes"]
+        assert [(e["episode"], e["title"], bool(e["path"])) for e in season] == [(n, f"Title {n}", n < 4) for n in range(1, 6)], season
+        assert season[3]["aired"] and not season[4]["aired"]
+        assert all(m == "GET" for m, _, _ in seen_a)                                    # only ever reads
+
+        # A server that stops answering: the saved list still links titles, and the page says what's wrong.
+        servers[0][2]()
+        fetch, arr.fetch = arr.fetch, lambda *a, **k: (_ for _ in ()).throw(arr.ArrError("Radarr didn't answer"))
+        try:
+            main.arrs.refresh()
+            r = main.title_arr(heat["id"])["entries"][0]
+            assert r["same_folder"] and "didn't answer" in r["error"] and r["url"].endswith("/movie/949")
+            assert "didn't answer" in main.settings_view()["arrs"][0]["error"]
+        finally:
+            arr.fetch = fetch
+        assert arr.Arrs(main.arrs.file, main.arrs.servers).find(main.arrs.servers()[0], "movies/Heat (1995)", {})[1]   # survives a restart
+
+        f = main.title_facts(heat["id"])["facts"]
+        assert f["directors"] == ["Michael Mann"] and f["certification"] == "R" and f["runtime"] == 170 and f["cast"][0]["role"] == "Vincent Hanna"
+        assert main.title_facts(chucky["id"])["facts"]["seasons"][1]["name"] == "Season 1"
+        assert main.title_facts(alien["id"]) == {"facts": None}
+    finally:
+        ur.urlopen = stubbed
+        main.store["settings"]["arrs"] = []
+
+
+def test_file_info():
+    """The tracks of a real little file, and None for one that isn't a video."""
+    import shutil
+    import subprocess
+    from app import info
+    assert [info.resolution(*x) for x in ((3840, 1600), (1920, 800), (1440, 1080), (1280, 536), (720, 480))] == ["4K", "1080p", "1080p", "720p", "SD"]
+    assert info.hdr({"color_transfer": "smpte2084"}) == "HDR10" and info.hdr({}) is None
+    if not shutil.which("ffmpeg"):
+        return
+    f = Path(tempfile.mkdtemp()) / "a.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=1280x720:d=1", "-f", "lavfi", "-i", "sine=d=1", "-metadata:s:a:0", "language=eng",
+                    "-c:v", "mpeg4", "-c:a", "ac3", str(f)], check=True)
+    p = info.probe(f)
+    assert p["video"]["name"] == "720p" and p["audio"][0]["codec"] == "ac3" and p["audio"][0]["lang"] == "eng" and p["duration"] > 0.9
+    f.write_bytes(b"nope" * 100)
+    assert info.probe(f) is None
+
+
 def test_own_images():
     """Images uploaded or linked by hand: JPEG/PNG kept as they are, other formats converted, junk refused."""
     import io
@@ -713,6 +833,8 @@ if __name__ == "__main__":
     test_stop()
     test_lengths()
     test_empty_files()
+    test_arr()
+    test_file_info()
     test_auto_fill()
     test_episode_titles()
     test_music()

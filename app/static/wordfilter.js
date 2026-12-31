@@ -1,4 +1,5 @@
-// Word filter tab: mute chosen words in movies with .mcf files (read by Rivulet).
+// The content filter: the list of movies on its own tab, and the filter section of a movie's page (title.js).
+// Mute chosen words in movies with .mcf files (read by Rivulet).
 // Uses $, esc, api, toast and poll from index.html.
 const wf = {rows: [], groups: [], sel: new Set(), limit: 300, openId: null, d: null, cues: null, dirty: false,
             cueQ: "", onlyFlagged: true, cueLimit: 200, words: false, jobKey: ""};
@@ -61,9 +62,7 @@ function wfGroupsFor(d) {
 
 // ------------------------------------------------------------ list
 async function wfShow() {
-  $("#wfList").hidden = !!wf.openId; $("#wfMovie").hidden = !wf.openId;
   if (!wf.groups.length) wf.groups = (await api("/api/wf/words")).groups;
-  if (wf.openId) return wfOpen(wf.openId);
   await wfLoadList();
 }
 async function wfLoadList() {
@@ -117,7 +116,7 @@ $("#wfRows").addEventListener("click", e => {
   const tr = e.target.closest("tr[data-id]"); if (!tr) return;
   const id = tr.dataset.id;
   if (e.target.classList.contains("chk")) { e.target.checked ? wf.sel.add(id) : wf.sel.delete(id); wfRender(); return; }
-  wfOpen(id);
+  goTitle(id, "filter");
 });
 $("#wfSelAll").onchange = e => { wf.rows.filter(wfMatches).forEach(r => e.target.checked ? wf.sel.add(r.id) : wf.sel.delete(r.id)); wfRender(); };
 ["#wfQ", "#wfFilter", "#wfCat"].forEach(s => $(s).addEventListener("input", () => { wf.limit = 300; wfRender(); }));
@@ -181,31 +180,28 @@ $("#wfTry").addEventListener("input", wfTry);
 // ------------------------------------------------------------ one movie
 async function wfOpen(id, fresh = false) {
   const changing = wf.openId !== id;
-  if (changing && wf.dirty && !confirm("Leave without saving your subtitle edits?")) return;
   wf.openId = id;
-  $("#wfList").hidden = true; $("#wfMovie").hidden = false;
-  if (changing) { wf.dirty = false; wf.cues = null; wf.muteFilter = ""; window.scrollTo(0, 0); }
+  if (changing) {
+    wf.dirty = false; wf.cues = null; wf.d = null; wf.muteFilter = "";
+    for (const c of ["Subs", "Words", "Hits", "Scenes", "Pub", "Edit"]) $(`#wf${c}Card`).innerHTML = "";
+    $("#wfState").innerHTML = `<span class="sub">Loading…</span>`;
+  }
   let d;
-  try { d = await api("/api/wf/movie?id=" + encodeURIComponent(id) + (fresh ? "&fresh=1" : "")); }
-  catch (e) { toast(e.message); return wfBack(); }
+  try {
+    if (!wf.groups.length) wf.groups = (await api("/api/wf/words")).groups; d = await api("/api/wf/movie?id=" + encodeURIComponent(id) + (fresh ? "&fresh=1" : "")); }
+  catch (e) { if (wf.openId === id) $("#wfState").innerHTML = `<span class="state-error">${esc(e.message)}</span>`; return; }
   if (wf.openId !== id) return;
   const newSubs = !wf.d || wf.d.row.id !== id || (wf.d.working?.version !== d.working?.version);
   wf.d = d;
   wfRenderTop();
   if (!wf.dirty && (newSubs || !wf.cues)) { wf.cues = d.working ? d.working.cues.map(c => [...c]) : null; wfRenderEditor(); }
 }
-function wfBack() {
-  if (wf.dirty && !confirm("Leave without saving your subtitle edits?")) return;
-  wf.openId = null; wf.d = null; wf.cues = null; wf.dirty = false;
-  $("#wfMovie").hidden = true; $("#wfList").hidden = false; wfLoadList();
-}
-$("#wfBack").onclick = wfBack;
+// The movie's page was left (title.js has asked about unsaved edits).
+function wfLeave() { wf.openId = null; wf.d = null; wf.cues = null; wf.dirty = false; wf.skipEdit = null; $("#wfAudio").pause(); }
 
 function wfRenderTop() {
   const d = wf.d, r = d.row, job = d.job, w = d.working;
   const [tc, tl] = WF_STATE[r.state];
-  $("#wfTitle").textContent = r.name;
-  $("#wfFile").textContent = r.file;
   $("#wfState").innerHTML = `<span class="b ${tc}">${tl}</span>`;
 
   // Subtitles
@@ -694,14 +690,13 @@ function wfPoll(s) {
   const w = s.wf; if (!w) return;
   const key = JSON.stringify([w.current?.id, w.current?.action, w.queued]);
   const changed = key !== wf.jobKey; wf.jobKey = key;
-  if ($("#wfView").hidden) return;
   if (wf.openId) {
     const cur = w.current?.id === wf.openId ? w.current : null;
     if (cur && $("#wfProg")) $("#wfProg").innerHTML = wfProgText(cur);
     if (cur && $("#wfLoadProg")) $("#wfLoadProg").innerHTML = wfProgText(cur);
     if (cur && !$("#wfLoadProg") && cur.step === "Reading subtitles") wfOpen(wf.openId);
     if (changed) wfOpen(wf.openId);
-  } else if (changed || (w.probe?.running && Date.now() - (wf.listAt || 0) > 15000) || (wf.probing && !w.probe?.running)) {
+  } else if (!$("#wfView").hidden && (changed || (w.probe?.running && Date.now() - (wf.listAt || 0) > 15000) || (wf.probing && !w.probe?.running))) {
     wf.listAt = Date.now(); wfLoadList();
   }
   wf.probing = !!w.probe?.running;
@@ -709,7 +704,7 @@ function wfPoll(s) {
 function wfStatusText(s) {
   const w = s.wf; if (!w) return "";
   const c = w.current;
-  if (c) return `Word filter · ${c.step || "working"}${c.unit === "%" ? ` ${c.done}%` : c.total ? ` ${c.done}/${c.total}` : ""}${w.queued ? ` · ${w.queued} queued` : ""}`;
+  if (c) return `Content filter · ${c.step || "working"}${c.unit === "%" ? ` ${c.done}%` : c.total ? ` ${c.done}/${c.total}` : ""}${w.queued ? ` · ${w.queued} queued` : ""}`;
   if (w.probe?.running) return `Checking subtitles · ${w.probe.done}/${w.probe.total}`;
   return "";
 }

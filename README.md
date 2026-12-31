@@ -15,7 +15,7 @@ and serves those markers to other apps.
   `[imdbid-tt0113277]`) or in an existing `.nfo` are used first. Otherwise
   Curator searches by title and year and accepts only clear winners. Anything
   in doubt is marked "Pick a match" and shows the candidates, and you can
-  search TMDB by hand from the item's panel.
+  search TMDB by hand from the title's page.
 - **Catch broken files.** An image only counts if it really is one: empty
   files, files of zeros and text saved as `.jpg` are listed as broken. An
   episode `.nfo` that names another show or episode counts as broken too.
@@ -53,6 +53,16 @@ and serves those markers to other apps.
   episode is only flagged when it's also far off from the other episodes of its
   season. Durations are cached by size and date, so after the first run only
   new files are read. Titles need a TMDB match to be checked.
+- **A page for every title.** Plot, cast, ratings, release dates and links to
+  TMDB, IMDb and TVDB; what is inside the movie file (resolution, HDR, audio and
+  subtitle tracks); each season's episodes, including the ones that are missing;
+  artwork, checks, the match, and the movie's content filter. Each page has its
+  own address, so it can be bookmarked.
+- **Radarr and Sonarr.** Add any number of them in Settings (say, one Radarr for
+  HD and one for UHD). A title's page then shows its status, quality and
+  downloads there and links to its entry, and the lists can show what isn't in
+  them. Entries are matched by folder, then by TMDB, IMDb or TVDB id; the
+  servers may see the media under other paths. Curator only reads from them.
 - **Find intros and end credits** in TV episodes. Intros: chapter markers, or
   the stretch of audio that repeats across a season's openings (BackScore's
   detector). Credits: chapter markers; credits rolling on true black near the
@@ -100,9 +110,10 @@ answer for are retried on the next run.
 Not in this version: recap markers, renaming files, editing
 metadata by hand, and sending markers to Jellyfin.
 
-## Word filter
+## Content filter
 
-The Word filter tab mutes chosen words in movies, for players that read
+Each movie's page has a Content filter section; the Content filter tab lists every
+movie and holds the word list. It mutes chosen words in movies, for players that read
 [MovieContentFilter](https://github.com/delight-im/MovieContentFilter) files,
 such as Rivulet on Apple TV. The movie file is never changed: Curator writes
 `filters/<video file name>.mcf` in the movies folder (`FILTERS_DIR` to change
@@ -198,8 +209,8 @@ set `TMDB_API_KEY` or enter it in Settings.
 | `DATA_DIR` | `/data` | Settings, matches, markers, users. Back it up. |
 | `CACHE_DIR` | `/cache` | Library index, TMDB responses, thumbnails. Safe to delete. |
 | `TMDB_API_KEY` | | Used when no key is saved in Settings |
-| `FILTERS_DIR` | `<MOVIES_DIR>/filters` | Where the Word filter writes `.mcf` files |
-| `WHISPER_MODELS_DIR` | `<CACHE_DIR>/whisper` | Speech models for the Word filter |
+| `FILTERS_DIR` | `<MOVIES_DIR>/filters` | Where the content filter writes `.mcf` files |
+| `WHISPER_MODELS_DIR` | `<CACHE_DIR>/whisper` | Speech models for the content filter |
 | `PUID` / `PGID` | | Owner of the files Curator writes |
 | `AUTH_MODE` | `off` | `authelia` puts every page behind an Authelia sign-in |
 | `AUTHELIA_URL`, `AUTHELIA_PORTAL_URL`, `APP_URL` | | Direct Authelia sign-in, as in BackScore |

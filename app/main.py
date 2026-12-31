@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-from . import auth, holes, library, music, runtime, wordfilter, writer
+from . import arr, auth, holes, info, library, music, runtime, wordfilter, writer
 from .music import MusicError
 from .intros import IntroFinder
 from .tmdb import TMDB, TMDBError
@@ -53,6 +53,7 @@ DEFAULT_SETTINGS = {
     "wf_threads": 0,       # whisper threads (0 = up to 12)
     "bazarr_url": "",      # e.g. http://192.168.1.65:6767: ask Bazarr to find missing subtitles
     "bazarr_key": "",
+    "arrs": [],            # Radarr and Sonarr servers: {"id", "type", "name", "url", "key", "link"}
 }
 
 lock = threading.RLock()
@@ -81,6 +82,8 @@ LENGTHS_FILE = CACHE_DIR / "lengths.json"
 lengths = {}                                                  # item id -> {"checked_at", "issues": [...]}
 length_state = {"running": False, "done": 0, "total": 0, "stop": False}
 empties = holes.EmptyShares(CACHE_DIR / "empty.json")         # movie file -> how much of it is only zeros
+arrs = arr.Arrs(CACHE_DIR / "arr.json", lambda: store["settings"].get("arrs") or [])
+file_info = info.FileInfo(CACHE_DIR / "fileinfo.json")        # movie file -> its tracks
 empty_state = {"running": False, "done": 0, "total": 0, "stop": False}
 
 
@@ -133,6 +136,7 @@ def run_scan():
         if wf:
             movies = [it for it in items.values() if it["kind"] == "movie"]
             threading.Thread(target=wf.probe_all, args=(movies,), daemon=True, name="wf-probe").start()
+        arrs.refresh_soon()
         sync_all_markers()
         if setting("auto_write"):
             auto_fill()
@@ -298,6 +302,7 @@ def view(it, full=False):
     v["length_issues"] = len((lengths.get(it["id"]) or {}).get("issues") or [])
     v["empty"] = empty_percent(it)
     v["missing"] = missing(it)
+    v["arr"] = bool(arrs.entries(it["kind"], *arr_key(it))) if arrs.connected(it["kind"]) else None
     v["match"] = {k: m.get(k) for k in ("tmdb_id", "mbid", "title", "year", "state", "error", "written_at")} if m else None
     if v["match"]:
         v["match"]["ref"] = m.get("tmdb_id") or m.get("mbid")   # whatever this item is matched by
@@ -334,6 +339,23 @@ def view(it, full=False):
         v["candidates"] = m.get("candidates") or []
         v["log"] = m.get("log") or []
     return v
+
+
+def known_ids(it) -> dict:
+    """The title's ids: the match's TMDB id, and what the folder name or .nfo says. Ids that belong
+    to another title than the one picked are left out."""
+    ids = {k: str(v) for k, v in (it.get("ids") or {}).items() if v}
+    tid = match_of(it["id"]).get("tmdb_id")
+    if tid and ids.get("tmdb") != str(tid):
+        ids = {"tmdb": str(tid)} if ids.get("tmdb") else {**ids, "tmdb": str(tid)}
+    return ids
+
+
+def arr_key(it):
+    """(folder, ids) for finding a title in Radarr or Sonarr; no folder when it shares one with others."""
+    if it["kind"] == "movie":
+        return (str(Path(it["file"]).parent) if it["own_folder"] else None), known_ids(it)
+    return it["file"], known_ids(it)
 
 
 def art_file(it, kind):
@@ -673,9 +695,11 @@ def page():
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
 
-@app.get("/wordfilter.js")
-def wordfilter_js():
-    return FileResponse(STATIC / "wordfilter.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+@app.get("/{name}.js", include_in_schema=False)
+def script(name: str):
+    if name not in ("title", "wordfilter"):
+        raise HTTPException(404)
+    return FileResponse(STATIC / f"{name}.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/favicon.svg")
@@ -702,6 +726,12 @@ def tmdb_logo():
 def get_library():
     with lock:
         items = [view(it) for it in index["items"].values()]
+        movies = [it for it in index["items"].values() if it["kind"] == "movie"]
+    if wf:   # where each movie's content filter stands
+        rows = {r["id"]: r for r in wf.rows(movies)}
+        for v in items:
+            if r := rows.get(v["id"]):
+                v["filter"] = {k: r[k] for k in ("state", "has_filter", "subs")}
     items.sort(key=lambda x: (x["kind"], x["category"].lower(), x["name"].lower()))
     return {"items": items, "scanned_at": index["scanned_at"], "scanning": index["scanning"],
             "has_key": bool(setting("tmdb_key")), "has_fanart_key": bool(setting("fanart_key")),
@@ -746,6 +776,85 @@ def item(id: str, fresh: bool = False):
         if it["kind"] == "movie":
             empties.check(MOVIES_DIR / it["file"])   # instant unless the file is new or was replaced
     return view(it, full=True)
+
+
+# ------------------------------------------------------------------ the title page
+# In parts, so the page shows what it has while slower answers (TMDB, Radarr, the file itself) come in.
+@app.get("/api/title/facts")
+def title_facts(id: str):
+    """What TMDB says about a movie or show; {"facts": None} when it isn't known which one it is."""
+    it = get_item(id)
+    if it["kind"] not in ("movie", "show"):
+        raise HTTPException(400, "Only movies and shows have this")
+    tid = known_ids(it).get("tmdb")
+    if not tid or not tid.isdigit():
+        return {"facts": None}
+    try:
+        return {"facts": info.facts(it["kind"], tmdb.details("movie" if it["kind"] == "movie" else "tv", tid))}
+    except TMDBError as e:
+        return {"facts": None, "error": str(e)}
+
+
+@app.get("/api/title/arr")
+def title_arr(id: str):
+    """The title's entries in Radarr or Sonarr, as they are right now."""
+    it = get_item(id)
+    if it["kind"] not in ("movie", "show"):
+        raise HTTPException(400, "Only movies and shows have this")
+    return {"connected": arrs.connected(it["kind"]), "entries": [arrs.describe(*e) for e in arrs.entries(it["kind"], *arr_key(it))]}
+
+
+@app.get("/api/title/file")
+def title_file(id: str):
+    """What is inside a movie's file."""
+    it = get_item(id)
+    if it["kind"] != "movie":
+        raise HTTPException(400, "Only movies have this")
+    f = MOVIES_DIR / it["file"]
+    try:
+        st = f.stat()
+    except OSError:
+        raise HTTPException(404, "The file isn't there any more (try a rescan)")
+    known, _ = file_info.get(f)
+    file_info.save()
+    return {"size": st.st_size, "modified": st.st_mtime, "media": known}
+
+
+@app.get("/api/title/season")
+def title_season(id: str, n: int):
+    """One season's episodes: the files here with their titles, and the aired ones Sonarr has no file for."""
+    it = get_item(id)
+    if it["kind"] != "show":
+        raise HTTPException(400, "Only shows have seasons")
+    mine = [e for e in view(it, full=True)["episodes"] if e["season"] == n]
+    sonarr, error = None, None
+    try:
+        sonarr = arrs.episodes(*arr_key(it))
+    except arr.ArrError as e:
+        error = str(e)
+    seasons, tid = {}, known_ids(it).get("tmdb")
+    if tid and tid.isdigit():
+        try:
+            seasons = {n: tmdb.season(tid, n)}
+        except TMDBError:
+            pass
+    out, have = [], set()
+    for e in mine:
+        nums = range(e["episode"], (e.get("episode_end") or e["episode"]) + 1)
+        have.update(nums)
+        found, how = writer.tmdb_episodes_for(e, seasons)
+        found = found if how in ("number", "moved") else []
+        son = [sonarr[(n, x)] for x in nums if (n, x) in (sonarr or {})]
+        out.append({**e, "title": " / ".join(dict.fromkeys(x.get("title") or "" for x in son)) or " / ".join(x.get("name") or "" for x in found),
+                    "date": next((x.get("airDate") for x in son), None) or next((x.get("air_date") for x in found), None),
+                    "overview": next((x.get("overview") for x in found if x.get("overview")), None) or next((x.get("overview") for x in son if x.get("overview")), None)})
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for (s, num), x in (sonarr or {}).items():
+        if s == n and num not in have:
+            out.append({"season": s, "episode": num, "path": None, "title": x.get("title"), "date": x.get("airDate"), "overview": x.get("overview"),
+                        "monitored": x.get("monitored"), "aired": bool(x.get("airDateUtc")) and x["airDateUtc"] <= now})
+    out.sort(key=lambda e: e["episode"])
+    return {"episodes": out, "sonarr": sonarr is not None, "error": error}
 
 
 @app.post("/api/scan")
@@ -1121,6 +1230,7 @@ class SettingsIn(BaseModel):
     wf_threads: int | None = None
     bazarr_url: str | None = None
     bazarr_key: str | None = None
+    arrs: list[dict] | None = None
     new_marker_key: bool = False
 
 
@@ -1137,7 +1247,7 @@ def settings_view():
             "wf_model": s.get("wf_model") or "base.en", "wf_threads": s.get("wf_threads") or 0,
             "wf_models": list(wordfilter.MODELS), "bazarr_url": s.get("bazarr_url") or "",
             "bazarr_key_set": bool(s.get("bazarr_key")), "filters_dir": str(wf.filters_dir) if wf else "",
-            "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
+            "arrs": arrs.view(), "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
 
 
 @app.get("/api/settings")
@@ -1147,8 +1257,16 @@ def get_settings():
 
 @app.post("/api/settings")
 def post_settings(body: SettingsIn):
+    changed = []
     with lock:
         s = store["settings"]
+        if body.arrs is not None:
+            before = s.get("arrs") or []
+            try:
+                s["arrs"] = arr.clean_servers(body.arrs, before)
+            except arr.ArrError as e:
+                raise HTTPException(400, str(e))
+            changed = [x for x in s["arrs"] if x not in before]
         if body.tmdb_key is not None:
             s["tmdb_key"] = body.tmdb_key.strip()
         if body.language:
@@ -1176,6 +1294,16 @@ def post_settings(body: SettingsIn):
         if body.new_marker_key:
             s["marker_api_key"] = secrets.token_urlsafe(24)
     save_store()
+    if changed:
+        try:
+            for x in changed:
+                app_name = (arr.fetch(x, "system/status", 10) or {}).get("appName") or ""
+                if app_name and app_name.lower() != x["type"]:
+                    raise arr.ArrError(f"{x['url']} is {app_name}, not {x['type'].capitalize()}")
+        except (arr.ArrError, AttributeError) as e:
+            raise HTTPException(400, f"Saved, but {e}")
+        finally:
+            arrs.refresh_soon()
     if body.tmdb_key:
         try:
             tmdb.get("/configuration")

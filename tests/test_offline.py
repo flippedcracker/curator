@@ -793,6 +793,112 @@ def test_file_info():
     assert info.probe(f) is None
 
 
+def test_scan_title():
+    """Scanning one title: checks its file anew, follows a replaced file, and drops one that is gone."""
+    from fastapi import HTTPException
+    if not main.index["items"]:
+        test_end_to_end()
+    d = main.MOVIES_DIR / "movies/Rescan (2001)"
+    d.mkdir()
+    size, old = 12 * 1024 * 1024, 1_600_000_000
+    a = d / "Rescan (2001) Bluray-720p.mkv"
+    a.write_bytes(bytes(size))
+    os.utime(a, (old, old))
+    main.index["items"].update({x["id"]: x for x in library.scan_movies_in(d, main.MOVIES_DIR)})
+    one = "movie:movies/Rescan (2001)/Rescan (2001) Bluray-720p.mkv"
+    main.set_match(one, tmdb_id=949, title="Rescan", state="picked")
+    assert main.scan_title(main.ScanTitle(id=one)) == {"id": one}
+    assert main.view(main.get_item(one))["empty"] == 100
+    a.write_bytes(os.urandom(size))                                    # same size and date: only a forced look sees it
+    os.utime(a, (old, old))
+    (d / "poster.jpg").write_bytes(JPEG)
+    main.rescan_title(one)
+    v = main.view(main.get_item(one))
+    assert v["empty"] == 0 and v["has"]["poster"]
+
+    a.rename(d / "Rescan (2001) Remux-1080p.mkv")                      # replaced under a new name: same movie, same match
+    two = "movie:movies/Rescan (2001)/Rescan (2001) Remux-1080p.mkv"
+    assert main.rescan_title(one) == two and one not in main.index["items"]
+    assert main.match_of(two)["title"] == "Rescan" and not main.match_of(one)
+
+    root, main.MOVIES_DIR = main.MOVIES_DIR, main.MOVIES_DIR / "unmounted"        # a missing share isn't a deleted movie
+    try:
+        main.rescan_title(two)
+        raise AssertionError("dropped a movie from a missing share")
+    except HTTPException as e:
+        assert e.status_code == 503 and two in main.index["items"]
+    finally:
+        main.MOVIES_DIR = root
+    for f in d.iterdir():
+        f.unlink()
+    d.rmdir()
+    assert main.rescan_title(two) is None and two not in main.index["items"]
+
+    show = "show:shows-horror/Chucky"
+    n = len(main.get_item(show)["episodes"])
+    e = tmp / "tv/shows-horror/Chucky/Season 01/Chucky - S01E09 - x.mkv"
+    e.touch()
+    assert main.rescan_title(show) == show and len(main.get_item(show)["episodes"]) == n + 1
+    e.unlink()
+    main.rescan_title(show)
+
+
+def test_arr_hook():
+    """Radarr's and Sonarr's messages scan just the folder they are about, and nothing outside the library."""
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    if not main.index["items"]:
+        test_end_to_end()
+    main.store["settings"]["hook_key"] = "hook"
+    req = lambda key: Request({"type": "http", "headers": [(b"x-api-key", key)] if key else []})
+    for bad in (None, b"nope"):
+        try:
+            main.arr_hook(req(bad), {"eventType": "Test"})
+            raise AssertionError("took a message without the key")
+        except HTTPException as e:
+            assert e.status_code == 401
+    send = lambda body: main.arr_hook(req(b"hook"), body)["result"]
+    assert send({"eventType": "Test", "instanceName": "Radarr", "movie": {"folderPath": "C:\\testpath"}}) == "test"
+
+    d = main.MOVIES_DIR / "movies/Hooked (2002)"
+    d.mkdir()
+    (d / "Hooked (2002).mkv").write_bytes(bytes(12 * 1024 * 1024))
+    one = "movie:movies/Hooked (2002)/Hooked (2002).mkv"
+    imported = {"eventType": "Download", "movie": {"folderPath": "/movies/Hooked (2002)"}}
+    assert send(imported) == send({**imported, "movie": {"folderPath": "/movies/movies/Hooked (2002)"}}) == "queued"   # two servers' views of it
+    assert list(main.hook_due) == [("movie", "movies/Hooked (2002)")]
+    for p in ("/movies/../../etc", "/etc", "/movies", "", None, "/movies/Never Downloaded (2030)", "a\0b/c"):
+        assert send({"eventType": "Download", "movie": {"folderPath": p}}) == "no such folder here", p
+    assert send({"eventType": "Health"}) == "ignored"
+
+    def due():
+        for k in main.hook_due:
+            main.hook_due[k] = 0
+        return main.scan_due()
+    assert main.scan_due() > 1 and one not in main.index["items"]      # waits for more messages first
+    main.index["scanning"] = True
+    due()
+    main.index["scanning"] = False
+    assert main.hook_due                                               # and for a full scan to finish
+    assert due() is None
+    assert main.view(main.get_item(one))["empty"] == 100 and "100% of the file is empty" in main.activity[0]["msg"]
+
+    (d / "Hooked (2002).mkv").unlink()                                 # deleted in Radarr, folder and all
+    d.rmdir()
+    assert send({"eventType": "MovieDelete", "movie": {"folderPath": "/movies/Hooked (2002)"}}) == "queued"
+    due()
+    assert one not in main.index["items"]
+
+    e = main.TV_DIR / "shows-horror/Chucky/Season 01/Chucky - S01E08 - x.mkv"
+    n = len(main.get_item("show:shows-horror/Chucky")["episodes"])
+    e.touch()
+    assert send({"eventType": "Download", "series": {"path": "/tv/shows-horror/Chucky"}}) == "queued"
+    due()
+    assert len(main.get_item("show:shows-horror/Chucky")["episodes"]) == n + 1
+    e.unlink()
+    main.rescan_title("show:shows-horror/Chucky")
+
+
 def test_own_images():
     """Images uploaded or linked by hand: JPEG/PNG kept as they are, other formats converted, junk refused."""
     import io
@@ -839,6 +945,8 @@ if __name__ == "__main__":
     test_empty_files()
     test_arr()
     test_file_info()
+    test_scan_title()
+    test_arr_hook()
     test_auto_fill()
     test_episode_titles()
     test_music()

@@ -23,8 +23,11 @@ and serves those markers to other apps.
 - **Write** the files listed below. Existing files are kept unless you choose
   "Replace all files". Each file is written to a temporary name first and then
   renamed, so a half-written file never appears.
-- **Keep up with new downloads.** The library is rescanned every 6 hours
-  (Settings), and opening a title re-reads its folder. With "Fill in missing
+- **Keep up with new downloads.** The whole library is scanned when Curator
+  starts and with "Scan library" (and every few hours, if set in Settings).
+  Opening a title re-reads its folder; "Scan again" on its page also checks its
+  file, TMDB and Radarr or Sonarr anew, and follows a file that was replaced
+  under another name. With "Fill in missing
   files automatically" on, each scan writes the missing files of every title
   Curator can match with confidence, and finds intros for new episodes of
   shows that already have them. Titles that need a match picked wait for you,
@@ -63,6 +66,9 @@ and serves those markers to other apps.
   downloads there and links to its entry, and the lists can show what isn't in
   them. Entries are matched by folder, then by TMDB, IMDb or TVDB id; the
   servers may see the media under other paths. Curator only reads from them.
+  With a Webhook connection in each (Settings shows the address and key), they
+  tell Curator about every imported, replaced, renamed or deleted file, and it
+  scans just that title, including the check for empty files.
 - **Find intros and end credits** in TV episodes. Intros: chapter markers, or
   the stretch of audio that repeats across a season's openings (BackScore's
   detector). Credits: chapter markers; credits rolling on true black near the

@@ -29,7 +29,7 @@ class TMDB:
         self.last = 0.0
 
     # ------------------------------------------------------------ http
-    def get(self, path: str, **params):
+    def get(self, path: str, fresh=False, **params):
         key = (self.key_fn() or "").strip()
         if not key:
             raise TMDBError("No TMDB API key: add one in Settings.")
@@ -43,7 +43,7 @@ class TMDB:
         url = f"{API}{path}?{urllib.parse.urlencode(sorted(params.items()))}"
         cache = self.cache_dir / (re.sub(r"[^\w.-]+", "_", url.replace(key, ""))[:180] + ".json")
         try:
-            if time.time() - cache.stat().st_mtime < CACHE_DAYS * 86400:
+            if not fresh and time.time() - cache.stat().st_mtime < CACHE_DAYS * 86400:
                 return json.loads(cache.read_text())
         except (OSError, ValueError):
             pass
@@ -103,16 +103,16 @@ class TMDB:
                     return hits[0]["id"]
         return None
 
-    def details(self, kind: str, tmdb_id):
+    def details(self, kind: str, tmdb_id, fresh=False):
         img_langs = f"{self.lang_short()},en,null"
         if kind == "movie":
-            return self.get(f"/movie/{tmdb_id}", append_to_response="credits,images,release_dates,external_ids",
+            return self.get(f"/movie/{tmdb_id}", fresh=fresh, append_to_response="credits,images,release_dates,external_ids",
                             include_image_language=img_langs)
-        return self.get(f"/tv/{tmdb_id}", append_to_response="aggregate_credits,credits,images,content_ratings,external_ids",
+        return self.get(f"/tv/{tmdb_id}", fresh=fresh, append_to_response="aggregate_credits,credits,images,content_ratings,external_ids",
                         include_image_language=img_langs)
 
-    def season(self, tmdb_id, number: int):
-        return self.get(f"/tv/{tmdb_id}/season/{number}", append_to_response="images",
+    def season(self, tmdb_id, number: int, fresh=False):
+        return self.get(f"/tv/{tmdb_id}/season/{number}", fresh=fresh, append_to_response="images",
                         include_image_language=f"{self.lang_short()},en,null")
 
     # ------------------------------------------------------------ matching

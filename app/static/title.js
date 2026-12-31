@@ -67,6 +67,23 @@ function loadParts(id) {
   part("facts", "facts"); part("arr", "arr");
   if (tp.item?.kind === "movie") part("file", "file");
 }
+async function scanTitle() {
+  const t = tp, id = t.id, kind = t.item.kind;
+  t.scanning = true; renderHero();
+  let r;
+  try { r = await api("/api/title/scan", {method: "POST", body: {id}}); }
+  catch (e) { toast(e.message); t.scanning = false; if (tp === t) renderHero(); return; }
+  t.scanning = false;
+  await loadLibrary();
+  if (tp !== t) return;                        // moved on meanwhile
+  if (!r.id) { toast("This title is no longer in the library"); location.hash = kind; return; }
+  if (r.id !== id) { toast("The file was replaced: showing the new one"); goTitle(r.id, t.section); return; }
+  t.seasons = {};
+  await openItem(id);
+  if (tp === t && kind !== "artist") loadParts(id);
+  if (tp === t && wf.openId === id && !wf.dirty) wfOpen(id);
+  toast("Scanned");
+}
 function renderTitle() {
   const i = tp.item;
   $("#tTabs").innerHTML = SECTIONS[i.kind].map(([s, l]) => `<a href="${titleHash(tp.id, s)}" data-s="${s}">${l}${tabMark(i, s)}</a>`).join("");
@@ -108,12 +125,13 @@ function renderHero() {
         ${f?.original_title && f.original_title !== f.title ? `<div class="sub">${esc(f.original_title)}</div>` : ""}
         <div class="meta">${meta.filter(Boolean).map(x => `<span>${esc(x)}</span>`).join("")}</div>
         ${rates.length ? `<div class="rates">${rates.map(([k, v]) => `<span><b>${esc(v)}</b> ${esc(k)}</span>`).join("")}</div>` : ""}
-        <div class="row-flex links">${links.filter(Boolean).join("")}</div>
+        <div class="row-flex links">${links.filter(Boolean).join("")}<button id="tScan" title="Look at this title again: its folder and file, TMDB${music ? "" : i.kind === "movie" ? ", Radarr" : ", Sonarr"}" ${tp.scanning ? "disabled" : ""}>${tp.scanning ? "Scanning…" : "Scan again"}</button></div>
         <div class="sub path">${esc(i.file)}</div>
       </div>
     </div>
     ${i.empty ? `<div class="alert">About ${i.empty}% of this movie file is empty: the data was never written, so playback stops and skipping hangs.
       It can't be repaired. ${a?.same_folder ? `Delete the file and search for a new one in <a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.server)}</a>.` : "Delete it and download it again."}</div>` : ""}`;
+  $("#tScan").onclick = scanTitle;
   $("#tBack").onclick = () => { location.hash = i.kind; };
   document.title = `${title} · Curator`;
 }

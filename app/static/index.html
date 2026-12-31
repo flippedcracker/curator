@@ -103,6 +103,7 @@
   #tHero .poster.sq { aspect-ratio: 1; }
   #tHero .txt { min-width: 0; display: grid; gap: 8px; justify-items: start; }
   #tHero h2 { margin: 0; font-size: 28px; line-height: 1.15; }
+  #tHero .links button { height: 30px; font-size: 13px; }
   #tHero .meta { display: flex; flex-wrap: wrap; color: #c5cad2; }
   #tHero .meta span + span::before { content: "·"; margin: 0 8px; color: var(--dim); }
   #tHero .rates { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: #c5cad2; }
@@ -274,7 +275,7 @@
   <span class="spacer"></span>
   <span id="status" class="pill">Idle</span>
   <button id="stopBtn" hidden title="Stop the background work: empty the queues and stop what is running at its next step">Stop</button>
-  <button id="scanBtn">Rescan library</button>
+  <button id="scanBtn" title="Look through every folder for new, changed and removed files">Scan library</button>
 </header>
 <main>
   <div id="keyBanner" class="banner" hidden>Curator needs a TMDB API key to look anything up.
@@ -424,6 +425,8 @@
         <p class="help" style="margin:0 0 8px">Each title's page then shows its status there and links to it. Curator only reads from them. The API key is under Settings → General in each one.</p>
         <div id="sArrs"></div>
         <div class="row-flex"><button id="sArrR">Add a Radarr</button><button id="sArrS">Add a Sonarr</button></div>
+        <p class="help" style="margin:10px 0 0"><b>New files straight away.</b> Radarr and Sonarr can tell Curator when a file is imported, replaced, renamed or deleted, and Curator then scans just that title.
+          In each one, under Settings → Connect, add a Webhook with the address <code id="sHookUrl"></code> (method POST) and a header named <code>X-Api-Key</code> with the value <code id="sHookKey"></code>.</p>
       </div>
       <h3 style="margin:8px 0 -6px">Music</h3>
       <label>fanart.tv API key
@@ -456,10 +459,10 @@
       <h3 style="margin:8px 0 -6px">Library</h3>
       <label class="row-flex"><input type="checkbox" class="chk" id="sIntros"> Find intros and credits automatically after writing a show's files</label>
       <label class="row-flex"><input type="checkbox" class="chk" id="sAuto"> Fill in missing files automatically after each scan</label>
-      <p class="help" style="margin:-12px 0 0">Writes the missing .nfo files and artwork of every title Curator can match with confidence, so new downloads get theirs within one rescan. Titles that need a match picked are left for you. Existing files are never replaced.</p>
-      <label>Rescan the library every
+      <p class="help" style="margin:-12px 0 0">Writes the missing .nfo files and artwork of every title Curator can match with confidence, so new downloads get theirs with the next scan. Titles that need a match picked are left for you. Existing files are never replaced.</p>
+      <label>Also scan the library every
         <span class="row-flex"><input type="text" id="sRescan" inputmode="decimal" style="width:72px"> hours</span>
-        <span class="help">Picks up files that Sonarr, Radarr or tinyMediaManager add or change. 0 = only at startup and with “Rescan library”. Opening a title always re-reads its folder.</span>
+        <span class="help">0 = only when Curator starts and with “Scan library”. Opening a title always re-reads its folder, and “Scan again” there checks everything about it.</span>
       </label>
       <div class="row-flex"><button class="primary" id="sSave">Save</button></div>
       <div>
@@ -752,7 +755,7 @@ $("#stopBtn").onclick = async () => {
   } catch (e) { toast(e.message); }
   poll();
 };
-$("#scanBtn").onclick = async () => { await api("/api/scan", {method: "POST"}); toast("Rescanning…"); setTimeout(poll, 800); };
+$("#scanBtn").onclick = async () => { await api("/api/scan", {method: "POST"}); toast("Scanning the library…"); setTimeout(poll, 800); };
 
 // ------------------------------------------------------------ image viewer
 document.addEventListener("keydown", e => {
@@ -983,9 +986,10 @@ async function loadSettings() {
   $("#sKey").placeholder = s.tmdb_key_set ? `Saved (${s.tmdb_key_hint})${s.tmdb_key_from_env ? " from TMDB_API_KEY" : ""}. Type to replace.` : "API key (v3) or API Read Access Token";
   $("#sLang").value = s.language || "";
   $("#sIntros").checked = !!s.auto_intros;
-  $("#sRescan").value = s.rescan_hours ?? 6;
+  $("#sRescan").value = s.rescan_hours ?? 0;
   $("#sAuto").checked = !!s.auto_write;
   $("#sMk").textContent = s.marker_api_key;
+  $("#sHookUrl").textContent = `${location.origin}/api/arr-hook`; $("#sHookKey").textContent = s.hook_key;
   $("#sDirs").innerHTML = `Movies folder: <code>${esc(s.movies_dir)}</code> · TV folder: <code>${esc(s.tv_dir)}</code> · Music folder: <code>${esc(s.music_dir)}</code>`;
   $("#sFanart").value = ""; $("#sFanart").placeholder = s.fanart_key_set ? "Saved. Type to replace." : "Personal API key";
   $("#sLidarrUrl").value = s.lidarr_url || "";

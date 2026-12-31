@@ -44,7 +44,7 @@ DEFAULT_SETTINGS = {
     "language": "en-US",
     "marker_api_key": "",
     "auto_intros": True,   # look for intros after writing a show's files
-    "rescan_hours": 6,     # full library scan every N hours (0 = only at startup and by hand)
+    "rescan_hours": 0,     # also scan the whole library every N hours (0 = only at startup and by hand)
     "auto_write": False,   # after each scan, write missing files for titles matched with confidence
     "fanart_key": "",      # fanart.tv personal API key: artist photos, backgrounds, logos
     "lidarr_url": "",      # e.g. http://192.168.1.10:8686: Lidarr's MusicBrainz ids for each folder
@@ -53,6 +53,7 @@ DEFAULT_SETTINGS = {
     "wf_threads": 0,       # whisper threads (0 = up to 12)
     "bazarr_url": "",      # e.g. http://192.168.1.65:6767: ask Bazarr to find missing subtitles
     "bazarr_key": "",
+    "hook_key": "",        # what Radarr and Sonarr send along with their messages
     "arrs": [],            # Radarr and Sonarr servers: {"id", "type", "name", "url", "key", "link"}
 }
 
@@ -275,6 +276,162 @@ def rescan_item(item_id: str):
         save_index()
 
 
+def library_root(kind: str) -> Path:
+    root = {"movie": MOVIES_DIR, "show": TV_DIR, "artist": MUSIC_DIR}[kind]
+    if not root.is_dir() or not any(root.iterdir()):   # unmounted: nothing was removed
+        raise HTTPException(503, "The library folder isn't there right now")
+    return root
+
+
+def sync_folder(kind: str, rel: str):
+    """Bring the index in line with one folder: a movie's, a show's or an artist's.
+    Returns (ids in it now, ids that went, {old id: new id} for a file replaced under a new name)."""
+    root = library_root(kind)
+    d = root / rel
+    found, moved = {}, {}
+    if d.is_dir():
+        if kind == "movie":
+            found = {x["id"]: x for x in library.scan_movies_in(d, root)}
+        else:
+            x = library.make_show(d, root) if kind == "show" else music.make_artist(d, root)
+            found = {x["id"]: x} if x else {}
+    with lock:
+        here = [i for i, x in index["items"].items() if x["kind"] == kind
+                and (Path(x["file"]).parent.as_posix() if kind == "movie" else x["file"]) == rel]
+        gone, new = [i for i in here if i not in found], [i for i in found if i not in here]
+        if kind == "movie" and len(gone) == len(new) == 1 and found[new[0]]["own_folder"]:
+            moved = {gone[0]: new[0]}
+            if new[0] not in store["matches"] and gone[0] in store["matches"]:
+                store["matches"][new[0]] = store["matches"].pop(gone[0])   # the same movie in a new file
+        names = {i: index["items"].pop(i)["name"] for i in gone}
+        index["items"].update(found)
+    save_index()
+    if moved:
+        save_store()
+    for i, name in names.items():
+        if i in moved:
+            note(f"{name}: the file was replaced by {Path(found[moved[i]]['file']).name}", moved[i])
+        else:
+            note(f"{name}: no longer in the library")
+    return list(found), gone, moved
+
+
+def rescan_title(item_id: str) -> str | None:
+    """Look at one title again, as if new: its folder, its file, TMDB, and Radarr or Sonarr.
+    Returns its id, which is another one when its file was replaced under a new name, or None when it's gone."""
+    it = get_item(item_id)
+    ids, _, moved = sync_folder(it["kind"], Path(it["file"]).parent.as_posix() if it["kind"] == "movie" else it["file"])
+    item_id = moved.get(item_id, item_id)
+    if item_id not in ids:
+        return None
+    check_title(item_id)
+    return item_id
+
+
+def check_title(item_id: str):
+    """Everything about a title apart from its folder, asked for or measured anew."""
+    it = get_item(item_id)
+    if it["kind"] == "artist":
+        return
+    tid = known_ids(it).get("tmdb")
+    try:
+        if tid and tid.isdigit():
+            tmdb.details("movie" if it["kind"] == "movie" else "tv", tid, fresh=True)
+            for n in it.get("seasons", []):
+                try:
+                    tmdb.season(tid, n, fresh=True)
+                except TMDBError:
+                    pass                      # TMDB doesn't have every season Sonarr does
+    except TMDBError:
+        pass                                  # the page says so itself when it asks
+    if it["kind"] == "movie":
+        f = MOVIES_DIR / it["file"]
+        for cache in (empties, durations, file_info):
+            cache.get(f, fresh=True)
+        empties.save()
+        file_info.save()
+        if wf:
+            wf.sources(it, fresh=True)
+    check_length(it)
+    save_lengths()
+    if arrs.connected(it["kind"]) and not arrs.entries(it["kind"], *arr_key(it)):
+        arrs.refresh()                        # maybe added there since the last scan
+
+
+# ------------------------------------------------------------------ messages from Radarr and Sonarr
+HOOK_WAIT = 20                                # seconds of quiet before a folder is scanned: a season pack sends many
+hook_due = {}                                 # (kind, folder) -> when to scan it
+hook_wake = threading.Event()
+
+
+def library_folder(kind: str, path) -> str | None:
+    """The folder here that Radarr or Sonarr calls "path" (they see the media under other paths):
+    the longest end of it that exists here, or is known from before it was deleted."""
+    parts = [p for p in str(path or "").replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") or "\0" in p for p in parts):
+        return None
+    root = library_root(kind)
+    with lock:
+        known = {(Path(x["file"]).parent.as_posix() if kind == "movie" else x["file"]) for x in index["items"].values() if x["kind"] == kind}
+    ends = ["/".join(parts[n:]) for n in range(len(parts))]
+    for end in ends:
+        # One level down is a category folder ("movies-kids"), never a title.
+        if (end in known or (root / end).is_dir()) and ("/" in end or end in known):
+            return end
+    return None
+
+
+def hook_event(body: dict) -> str:
+    """One message from Radarr or Sonarr's webhook. Returns what was made of it."""
+    event = str(body.get("eventType") or "")
+    if event == "Test":
+        note(f"{body.get('instanceName') or 'Radarr or Sonarr'}: the connection to Curator works")
+        return "test"
+    for key, kind in (("movie", "movie"), ("series", "show")):
+        x = body.get(key)
+        if not isinstance(x, dict):
+            continue
+        rel = library_folder(kind, x.get("folderPath") or x.get("path"))
+        if not rel:
+            return "no such folder here"      # nothing downloaded yet, or not in Curator's folders
+        with lock:
+            hook_due[(kind, rel)] = time.time() + HOOK_WAIT
+        hook_wake.set()
+        log.info("%s: %s, will scan %s", body.get("instanceName") or key, event, rel)
+        return "queued"
+    return "ignored"
+
+
+def scan_due() -> float | None:
+    """Scan the folders whose time has come. Returns how long until the next one, None when there is none."""
+    with lock:
+        due = [] if index["scanning"] else [k for k, t in hook_due.items() if t <= time.time()]   # a full scan would undo it
+        for k in due:
+            del hook_due[k]
+    for kind, rel in due:
+        try:
+            ids, _, moved = sync_folder(kind, rel)
+            for i in ids:
+                check_title(i)
+                it = get_item(i)
+                pct = empty_percent(it)
+                note(f"{it['name']}: scanned after a change in {'Radarr' if kind == 'movie' else 'Sonarr'}"
+                     + (f". About {pct}% of the file is empty; it needs downloading again" if pct else ""), i)
+                if setting("auto_write"):
+                    auto_fill([it])
+        except Exception as e:
+            log.exception("Scanning %s failed", rel)
+            note(f"{rel}: scan failed ({getattr(e, 'detail', None) or e})")
+    with lock:
+        return max(1.0, min(hook_due.values()) - time.time()) if hook_due else None
+
+
+def hook_worker():
+    while True:
+        hook_wake.wait(scan_due())
+        hook_wake.clear()
+
+
 # ------------------------------------------------------------------ item views
 def match_of(item_id):
     return store["matches"].get(item_id) or {}
@@ -370,7 +527,7 @@ def get_item(item_id):
     with lock:
         it = index["items"].get(item_id)
     if not it:
-        raise HTTPException(404, "Not in the library (try a rescan)")
+        raise HTTPException(404, "Not in the library (try scanning it again)")
     return it
 
 
@@ -565,12 +722,13 @@ def sync_markers(it) -> int:
     return changed
 
 
-def auto_fill():
-    """After a scan: write the missing files of every title that can be matched with confidence.
+def auto_fill(items=None):
+    """After a scan (of everything, or of these items): write the missing files of every title that can be matched with confidence.
     Skipped: titles waiting for a person to pick a match, and titles whose gaps are exactly the
     ones left after the last automatic try (e.g. TMDB has no clear logo for it)."""
-    with lock:
-        items = list(index["items"].values())
+    if items is None:
+        with lock:
+            items = list(index["items"].values())
     queued = 0
     for it in items:
         gaps = missing(it)
@@ -647,6 +805,9 @@ async def lifespan(_app):
     if not store["settings"].get("marker_api_key"):
         store["settings"]["marker_api_key"] = secrets.token_urlsafe(24)
         save_store()
+    if not store["settings"].get("hook_key"):
+        store["settings"]["hook_key"] = secrets.token_urlsafe(24)
+        save_store()
     auth.init()
     wf = wordfilter.WordFilter(MOVIES_DIR, DATA_DIR, CACHE_DIR, setting, note,
                                lambda: [it for it in index["items"].values() if it["kind"] == "movie"], movie_meta)
@@ -663,6 +824,7 @@ async def lifespan(_app):
     threading.Thread(target=worker, daemon=True, name="jobs").start()
     threading.Thread(target=run_scan, daemon=True, name="scan").start()
     threading.Thread(target=rescan_timer, daemon=True, name="rescan-timer").start()
+    threading.Thread(target=hook_worker, daemon=True, name="arr-hooks").start()
     yield
 
 
@@ -682,7 +844,8 @@ def marker_key_ok(request: Request) -> bool:
 async def require_sign_in(request: Request, call_next):
     path = request.url.path
     # /filters/ is open: Rivulet fetches .mcf files there and can't sign in.
-    if (not auth.enabled() or path in OPEN_PATHS or path.startswith("/filters/") or auth.current_user(request)
+    # /api/arr-hook checks its own key: Radarr and Sonarr can't sign in.
+    if (not auth.enabled() or path in OPEN_PATHS or path == "/api/arr-hook" or path.startswith("/filters/") or auth.current_user(request)
             or (path.startswith("/api/markers") and marker_key_ok(request))):
         return await call_next(request)
     if path.startswith("/api/"):
@@ -814,7 +977,7 @@ def title_file(id: str):
     try:
         st = f.stat()
     except OSError:
-        raise HTTPException(404, "The file isn't there any more (try a rescan)")
+        raise HTTPException(404, "The file isn't there any more. Use “Scan again”.")
     known, _ = file_info.get(f)
     file_info.save()
     return {"size": st.st_size, "modified": st.st_mtime, "media": known}
@@ -861,6 +1024,24 @@ def title_season(id: str, n: int):
 def scan():
     threading.Thread(target=run_scan, daemon=True).start()
     return {"ok": True}
+
+
+@app.post("/api/arr-hook")
+def arr_hook(request: Request, body: dict):
+    """Radarr's and Sonarr's Webhook connection: they say when a file was imported, replaced, renamed or deleted."""
+    key, want = request.headers.get("x-api-key") or "", store["settings"].get("hook_key") or ""
+    if not want or not secrets.compare_digest(key.encode(), want.encode()):
+        raise HTTPException(401, "Wrong or missing X-Api-Key")
+    return {"result": hook_event(body)}
+
+
+class ScanTitle(BaseModel):
+    id: str
+
+
+@app.post("/api/title/scan")
+def scan_title(body: ScanTitle):
+    return {"id": rescan_title(body.id)}
 
 
 class Ids(BaseModel):
@@ -1240,14 +1421,14 @@ def settings_view():
     return {"tmdb_key_set": bool(key), "tmdb_key_hint": (key[:4] + "…" + key[-4:]) if len(key) > 10 else "",
             "tmdb_key_from_env": not s.get("tmdb_key") and bool(os.environ.get("TMDB_API_KEY")),
             "language": s.get("language"), "auto_intros": s.get("auto_intros"),
-            "rescan_hours": s.get("rescan_hours", 6), "auto_write": bool(s.get("auto_write")),
+            "rescan_hours": s.get("rescan_hours", 0), "auto_write": bool(s.get("auto_write")),
             "marker_api_key": s.get("marker_api_key"),
             "fanart_key_set": bool(s.get("fanart_key")), "lidarr_url": s.get("lidarr_url") or "",
             "lidarr_key_set": bool(s.get("lidarr_key")),
             "wf_model": s.get("wf_model") or "base.en", "wf_threads": s.get("wf_threads") or 0,
             "wf_models": list(wordfilter.MODELS), "bazarr_url": s.get("bazarr_url") or "",
             "bazarr_key_set": bool(s.get("bazarr_key")), "filters_dir": str(wf.filters_dir) if wf else "",
-            "arrs": arrs.view(), "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
+            "arrs": arrs.view(), "hook_key": s.get("hook_key"), "movies_dir": str(MOVIES_DIR), "tv_dir": str(TV_DIR), "music_dir": str(MUSIC_DIR)}
 
 
 @app.get("/api/settings")

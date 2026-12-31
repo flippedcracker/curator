@@ -54,7 +54,7 @@ class Durations:
         except (OSError, ValueError):
             self.data = {}
 
-    def get(self, f: Path):
+    def get(self, f: Path, fresh=False):
         try:
             st = f.stat()
         except OSError:
@@ -63,7 +63,7 @@ class Durations:
         stamp = [st.st_size, int(st.st_mtime)]
         with self.lock:
             hit = self.data.get(key)
-        if hit and hit[:2] == stamp:
+        if hit and hit[:2] == stamp and not fresh:
             return hit[2], True
         d = self.measure(f)
         if d is None and not self.keep_failures:

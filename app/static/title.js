@@ -85,6 +85,42 @@ async function replaceTitle(server) {
     if (tp === t) location.hash = "activity";
   } catch (e) { toast(e.message); busy(false); }
 }
+// Remove a title from everywhere: the server says what would go, this asks, and only what was shown is removed.
+async function removeTitle() {
+  const t = tp, i = t.item, name = $("#tHero h2").textContent, dlg = $("#rmDialog"), app = i.kind === "movie" ? "Radarr" : "Sonarr";
+  const busy = on => { t.removing = on; if (tp === t) renderHero(); };
+  busy(true);
+  let c; try { c = await api("/api/title/remove?id=" + encodeURIComponent(t.id)); } catch (e) { toast(e.message); busy(false); return; }
+  if (tp !== t) return;
+  const mine = c.entries.filter(e => e.same), others = c.entries.filter(e => !e.same), dl = mine.flatMap(e => e.downloads);
+  const bin = c.whole && mine.find(e => e.recycle_bin);
+  $("#rmTitle").textContent = `Remove “${name}” completely?`;
+  $("#rmBody").innerHTML = `<ul>
+    <li>${c.whole ? `The folder <b>${esc(c.folder)}</b> with everything in it` : `Only the files named after this one, as other files share <b>${esc(c.folder)}</b>`}: ${c.count} file${c.count === 1 ? "" : "s"}, ${fmtSize(c.size)}${
+      c.videos.length > 1 ? `<br><span class="sub">${c.videos.length} videos: ${c.videos.slice(0, 4).map(esc).join(", ")}${c.videos.length > 4 ? "…" : ""}</span>` : ""}</li>
+    ${mine.map(e => `<li>Its entry in <b>${esc(e.server)}</b></li>`).join("") || `<li class="sub">It has no entry for this folder in ${app}</li>`}
+    ${dl.length ? `<li>${dl.length} unfinished download${dl.length === 1 ? "" : "s"}: ${dl.slice(0, 3).map(esc).join(", ")}${dl.length > 3 ? "…" : ""}</li>` : ""}
+    <li>What Curator knows about it${c.filters.length ? `, and its content filter${c.skips ? ` with ${c.skips} scene skip${c.skips === 1 ? "" : "s"}` : ""}` : ""}</li></ul>
+    ${others.map(e => `<label><input type="checkbox" class="chk rmOther" value="${esc(e.id)}"><span>Also the other copy in <b>${esc(e.server)}</b>, with its files: ${esc(e.path)}${e.size ? `, ${fmtSize(e.size)}` : ""}</span></label>`).join("")}
+    ${c.entries.length ? `<label><input type="checkbox" class="chk" id="rmExclude"><span>Keep ${app}'s import lists from adding it again</span></label>` : ""}
+    ${c.unread.length ? `<p class="state-review">${c.unread.map(esc).join(" and ")} couldn't be read, so check there yourself.</p>` : ""}
+    <p class="state-error">${bin ? `${esc(bin.server)} moves the folder to its recycle bin.` : "This can't be undone."}</p>`;
+  $("#rmGo").textContent = `Delete ${c.count} file${c.count === 1 ? "" : "s"} and remove`;
+  dlg.returnValue = "";
+  $("#rmGo").onclick = () => dlg.close("go");
+  dlg.showModal();
+  await new Promise(r => dlg.addEventListener("close", r, {once: true}));
+  if (dlg.returnValue !== "go" || tp !== t) { busy(false); return; }
+  try {
+    const r = await api("/api/title/remove", {method: "POST", body: {id: t.id, count: c.count, size: c.size,
+      others: [...dlg.querySelectorAll(".rmOther:checked")].map(x => x.value), exclude: !!$("#rmExclude")?.checked}});
+    t.removing = false;
+    wf.dirty = false;                          // its subtitle edits went with it
+    if (tp === t) location.hash = i.kind;
+    toast(r.problems.length ? `Removed, but ${r.problems[0]}` : `“${name}” is gone${r.removed_from.length ? `, from ${r.removed_from.join(" and ")} too` : ""}`);
+    await loadLibrary(); poll();
+  } catch (e) { toast(e.message); busy(false); }
+}
 async function scanTitle() {
   const t = tp, id = t.id, kind = t.item.kind;
   t.scanning = true; renderHero();
@@ -144,7 +180,7 @@ function renderHero() {
         ${f?.original_title && f.original_title !== f.title ? `<div class="sub">${esc(f.original_title)}</div>` : ""}
         <div class="meta">${meta.filter(Boolean).map(x => `<span>${esc(x)}</span>`).join("")}</div>
         ${rates.length ? `<div class="rates">${rates.map(([k, v]) => `<span><b>${esc(v)}</b> ${esc(k)}</span>`).join("")}</div>` : ""}
-        <div class="row-flex links">${links.filter(Boolean).join("")}<button id="tScan" title="Look at this title again: its folder and file, TMDB${music ? "" : i.kind === "movie" ? ", Radarr" : ", Sonarr"}" ${tp.scanning ? "disabled" : ""}>${tp.scanning ? "Scanning…" : "Scan again"}</button></div>
+        <div class="row-flex links">${links.filter(Boolean).join("")}<button id="tScan" title="Look at this title again: its folder and file, TMDB${music ? "" : i.kind === "movie" ? ", Radarr" : ", Sonarr"}" ${tp.scanning ? "disabled" : ""}>${tp.scanning ? "Scanning…" : "Scan again"}</button>${music ? "" : `<button id="tRemove" title="Delete all its files and take it out of ${i.kind === "movie" ? "Radarr" : "Sonarr"}" ${tp.removing ? "disabled" : ""}>${TRASH} ${tp.removing ? "Removing…" : "Remove…"}</button>`}</div>
         <div class="sub path">${esc(i.file)}</div>
       </div>
     </div>
@@ -152,6 +188,7 @@ function renderHero() {
       It can't be repaired. ${owners.length ? `<div class="row-flex">${owners.map(e => `<button class="tReplace" data-server="${esc(e.id)}" ${tp.replacing ? "disabled" : ""}>${tp.replacing ? "Working…" : `Replace with ${esc(e.server)}…`}</button>`).join("")}
         <span>Deletes this file and searches for a new one. You'll be asked first.</span></div>` : tp.arr ? "Delete it and download it again." : ""}</div>` : ""}`;
   $("#tScan").onclick = scanTitle;
+  if (!music) $("#tRemove").onclick = removeTitle;
   $("#tHero").querySelectorAll(".tReplace").forEach(b => b.onclick = () => replaceTitle(b.dataset.server));
   $("#tBack").onclick = () => { location.hash = i.kind; };
   document.title = `${title} · Curator`;

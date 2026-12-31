@@ -296,6 +296,18 @@ def test_auto():
         until(lambda: not st().get("auto"))
         assert w.working(new["id"])["edited"] and "edited here" in notes[-1]
 
+        assert w.working(new["id"]) and w.filter_file(new).exists()
+        twin = {**new, "id": "movie:movies-uhd/New (2021)/New (2021).mkv"}     # its filter goes by the same name
+        w.movie_items = lambda: [new, twin]
+        saved = json.dumps(w.state(new["id"])), w.working(new["id"])
+        w.forget([new])
+        assert w.filter_file(new).exists() and not w.working(new["id"]) and new["id"] not in w.movies
+        w.movie_items = lambda: [new]
+        w.forget([new])
+        assert not w.filter_file(new).exists()
+        w.movies[new["id"]] = json.loads(saved[0])
+        w._save_working(new["id"], saved[1])
+
         w.carry(new["id"], "movie:other")
         assert w.movies["movie:other"] == {"never": ["fuck"]}
         (d / "New (2021).en.srt").unlink()

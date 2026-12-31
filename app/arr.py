@@ -3,7 +3,7 @@
 Any number of servers can be set up (say, one Radarr for HD and one for UHD). Each one's library is
 fetched as a whole and kept as a trimmed copy, so the lists here never wait for it; opening a title
 asks for that one entry again, with its download queue. Curator only reads from them, except when a
-person asks for a damaged movie to be replaced (replace_file).
+person asks for a damaged movie to be replaced (replace_file) or a title to be removed (remove).
 
 They usually see the media under other paths ("/movies-uhd/Heat (1995)", "/tv/shows/24"), so entries
 are matched by the last folders of the path, then by TMDB, IMDb or TVDB id.
@@ -29,7 +29,7 @@ KEEP = ("id", "title", "year", "titleSlug", "path", "tmdbId", "imdbId", "tvdbId"
 
 
 class ArrError(Exception):
-    pass
+    code = None                               # the HTTP status, when the server answered with one
 
 
 def clean_url(u) -> str:
@@ -72,7 +72,9 @@ def call(server: dict, method: str, path: str, body=None, timeout=30, **params):
             text = r.read()
             return json.loads(text) if text or method == "GET" else None
     except urllib.error.HTTPError as e:
-        raise ArrError(f"{server['name']} said {e.code}" + (" (wrong API key?)" if e.code in (401, 403) else ""))
+        err = ArrError(f"{server['name']} said {e.code}" + (" (wrong API key?)" if e.code in (401, 403) else ""))
+        err.code = e.code
+        raise err
     except ValueError:
         raise ArrError(f"{server['name']} didn't send what Curator expected: is {server['url']} the right address?")
     except OSError as e:
@@ -106,6 +108,35 @@ def replace_file(server: dict, entry: dict, file_id: int):
     except ArrError as e:
         e.deleted = True
         raise
+
+
+def removal(server: dict, entry: dict) -> dict | None:
+    """A movie or show as the server has it now, with its unfinished downloads; None when it's gone there."""
+    movie = server["type"] == "radarr"
+    try:
+        e = fetch(server, f"{LIST_PATH[server['type']]}/{entry['id']}", 15)
+    except ArrError as x:
+        if x.code == 404:
+            return None
+        raise
+    downloads = {q.get("downloadId") or q["id"]: q for q in fetch(server, "queue/details", 15, **{"movieId" if movie else "seriesId": entry["id"]})}
+    return {"id": e["id"], "path": e.get("path"), "size": e.get("sizeOnDisk") or (e.get("statistics") or {}).get("sizeOnDisk") or 0,
+            "downloads": [{"id": q["id"], "title": q.get("title")} for q in downloads.values()]}
+
+
+def remove(server: dict, now: dict, files: bool, exclude: bool):
+    """Cancel the title's downloads and remove it from the server, with its folder if files."""
+    def gone_is_fine(path, **params):
+        try:
+            call(server, "DELETE", path, None, 60, **params)
+        except ArrError as e:
+            if e.code != 404:
+                raise
+    for q in now["downloads"]:
+        gone_is_fine(f"queue/{q['id']}", removeFromClient="true", blocklist="false")
+    radarr = server["type"] == "radarr"
+    gone_is_fine(f"{LIST_PATH[server['type']]}/{now['id']}", deleteFiles=str(files).lower(),
+                 **{"addImportExclusion" if radarr else "addImportListExclusion": str(exclude).lower()})
 
 
 def tail(path: str, n: int) -> str:

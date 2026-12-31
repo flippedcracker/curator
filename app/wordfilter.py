@@ -520,6 +520,23 @@ class WordFilter:
         self.auto_wake.set()
         return True
 
+    def forget(self, items):
+        """These movies were removed: drop their filter files and everything known about them."""
+        ids = {it["id"] for it in items}
+        used = {self.filter_file(x).name for x in self.movie_items() if x["id"] not in ids}
+        for it in items:
+            f = self.filter_file(it)
+            if f.name not in used:                # filters go by file name: another copy may use the same one
+                f.unlink(missing_ok=True)
+            key = self._key(it["id"])
+            (self.subs_dir / f"{key}.json").unlink(missing_ok=True)
+            for b in self.backup_dir.glob(f"{key}-*"):
+                b.unlink(missing_ok=True)
+            with self.lock:
+                self.movies.pop(it["id"], None)
+                self.probes.pop(it["file"], None)
+        self._save_movies()
+
     def _auto_done(self, item_id):
         with self.lock:
             had = (self.movies.get(item_id) or {}).pop("auto", None)

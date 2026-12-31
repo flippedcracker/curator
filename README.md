@@ -69,6 +69,10 @@ and serves those markers to other apps.
   with one exception: "Replace" on a damaged movie's page has Radarr delete the
   file (after checking it again and asking you) and search for a new one. The
   Activity tab lists the movies still waiting for theirs.
+  "Remove…" on a movie's or show's page does away with it altogether, after
+  showing what would go: its folder, its entry and unfinished downloads in
+  Radarr or Sonarr, its content filter, and what Curator knows about it. When
+  other titles share the folder, only its own files go.
   With a Webhook connection in each (Settings shows the address and key), they
   tell Curator about every imported, replaced, renamed or deleted file, and it
   scans just that title, including the check for empty files.

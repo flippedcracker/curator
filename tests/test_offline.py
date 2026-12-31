@@ -1056,6 +1056,150 @@ def test_replace():
         main.store["settings"]["arrs"] = []
 
 
+def test_remove():
+    """Removing a title takes its folder, its Radarr entry and its downloads, and never anything of another title."""
+    import shutil
+    import urllib.request as ur
+    from fastapi import HTTPException
+    import fake_arr
+    if not main.index["items"]:
+        test_end_to_end()
+    root = main.MOVIES_DIR / "movies"
+
+    def make(folder, *names):
+        d = root / folder
+        d.mkdir(exist_ok=True)
+        for n in names:
+            (d / n).parent.mkdir(exist_ok=True)
+            (d / n).write_bytes(b"x")
+        main.sync_folder("movie", f"movies/{folder}")
+        return d, [f"movie:movies/{folder}/{n}" for n in names if n.endswith(".mkv")]
+    d, (one,) = make("Doomed (2004)", "Doomed (2004).mkv", "poster.jpg", ".hidden", "Subs/en.srt")
+    keep = main.MOVIES_DIR / "keep.txt"
+    keep.write_text("keep")
+    (d / "link").symlink_to(keep)
+    (d / "linked").symlink_to(root / "Heat (1995)")
+    main.set_match(one, tmdb_id=70, title="Doomed", state="picked")
+    m = fake_arr.movie(1, "/movies/Doomed (2004)", 70)
+    other = fake_arr.movie(2, "/movies/movies-uhd/Doomed (2004)", 70)
+    broken, by_radarr = set(), []
+
+    def change(method, path, sent):
+        if path in broken:
+            return False
+        if path == "movie/1" and by_radarr:
+            shutil.rmtree(d)
+        return True
+    stubbed, ur.urlopen = ur.urlopen, REAL_URLOPEN
+    downloads = [{"id": 5, "downloadId": "A", "title": "Doomed.2160p"}, {"id": 6, "downloadId": "A", "title": "Doomed.2160p"}]
+    base = {"config/mediamanagement": {"recycleBin": ""}, "on change": change}
+    u1, seen1, stop1 = fake_arr.start({**base, "movie": [m], "movie/1": m, "queue/details": downloads})
+    u2, seen2, stop2 = fake_arr.start({**base, "movie": [other], "movie/2": other, "queue/details": []})
+    main.store["settings"]["arrs"] = [{"id": i, "type": "radarr", "name": n, "url": u, "key": fake_arr.KEY, "link": ""}
+                                      for i, n, u in (("a", "Radarr", u1), ("b", "Radarr UHD", u2))]
+    changes = lambda seen: [(a, b, c) for a, b, c in seen if a != "GET"]
+    wait, main.REMOVE_WAIT = main.REMOVE_WAIT, 0.3
+
+    def go(i, **kw):
+        c = main.remove_check(i)
+        return main.remove(main.RemoveTitle(**{"id": i, "count": c["count"], "size": c["size"], **kw}))
+
+    def refused(code, why, i=one, **kw):
+        try:
+            go(i, **kw)
+            raise AssertionError("removed it anyway")
+        except HTTPException as e:
+            assert e.status_code == code and why in e.detail, e.detail
+    try:
+        main.arrs.refresh()
+        c = main.remove_check(one)
+        assert c["whole"] and c["count"] == 5 and c["folder"] == "movies/Doomed (2004)", c     # a linked folder is not a file
+        assert [(e["server"], e["same"], e["downloads"]) for e in c["entries"]] == [("Radarr", True, ["Doomed.2160p"]), ("Radarr UHD", False, [])]
+        refused(409, "files changed", count=99)
+        main.job_state["queued"][one] = "write"
+        refused(409, "working on this")
+        main.job_state["queued"].clear()
+        m["path"] = "/movies/Elsewhere (2004)"
+        refused(409, "moved this title")
+        m["path"] = "/movies/Doomed (2004)"
+        assert not changes(seen1) and not changes(seen2) and len(list(d.iterdir())) == 6
+        broken.add("movie/1")
+        refused(502, "deleted no files")
+        assert (d / "poster.jpg").exists() and one in main.index["items"]
+        broken.clear()
+        seen1.clear()
+
+        assert go(one, exclude=True) == {"ok": True, "removed_from": ["Radarr"], "problems": []}     # Radarr left the files: Curator does it
+        assert changes(seen1) == [("DELETE", "queue/6", "removeFromClient=true&blocklist=false"), ("DELETE", "movie/1", "deleteFiles=true&addImportExclusion=true")]
+        assert not changes(seen2)                                             # the other copy wasn't asked for
+        assert not d.exists() and keep.read_text() == "keep" and (root / "Heat (1995)").is_dir() and any((root / "Heat (1995)").iterdir())
+        assert one not in main.index["items"] and one not in main.store["matches"]
+
+        make("Doomed (2004)", "Doomed (2004).mkv")                            # Radarr deletes the folder itself; both copies
+        main.set_match(one, tmdb_id=70, title="Doomed", state="picked")
+        by_radarr.append(1)
+        main.REMOVE_WAIT = 5
+        assert go(one, others=["b"])["removed_from"] == ["Radarr", "Radarr UHD"] and not d.exists()
+        assert changes(seen2) == [("DELETE", "movie/2", "deleteFiles=true&addImportExclusion=false")]
+        by_radarr.clear()
+        main.REMOVE_WAIT = 0.3
+
+        base["config/mediamanagement"]["recycleBin"] = "/bin"                 # still being moved to the bin: left alone
+        make("Doomed (2004)", "Doomed (2004).mkv")
+        main.set_match(one, tmdb_id=70, title="Doomed", state="picked")
+        assert "recycle bin" in go(one)["problems"][0] and d.exists() and one in main.index["items"]
+        base["config/mediamanagement"]["recycleBin"] = ""
+
+        # Two different movies in one folder: only the one's own files, and Radarr is told to leave the folder.
+        both, (x, y) = make("Pair", "Doomed (2004).mkv", "Saved (2005).mkv")
+        (both / "Doomed (2004).en.srt").write_text("x")
+        seen1.clear()
+        m["path"] = "/movies/movies/Pair"
+        main.arrs.refresh()
+        main.set_match(x, tmdb_id=70, title="Doomed", state="picked")
+        assert not main.remove_check(x)["whole"]
+        go(x)
+        assert changes(seen1)[-1] == ("DELETE", "movie/1", "deleteFiles=false&addImportExclusion=false")
+        assert [f.name for f in both.iterdir()] == ["Saved (2005).mkv"] and y in main.index["items"]
+        # Two files known to be the same movie: the folder is one title.
+        _, (p1, p2) = make("Pair", "Saved (2005).mkv", "Saved (2005) 2160p.mkv")
+        for i in (p1, p2):
+            main.set_match(i, tmdb_id=71, title="Saved", state="picked")
+        go(p1)
+        assert not both.exists() and p2 not in main.index["items"]
+        # Not matched to anything: by their names, strictly.
+        vids = lambda folder, *stems: [{"id": f"movie:x/{folder}/{s}", "kind": "movie", "file": f"x/{folder}/{s}.mkv", "ids": {}} for s in stems]
+        for folder, stems, want in (("Firefox (1982)", ("Firefox-part1", "Firefox-part2"), True), ("Herbie 2 (1974)", ("Herbie Rides Again cd1", "Herbie Rides Again cd2"), True),
+                                    ("Unforgiven (1992)", ("Unforgiven (1992) Bluray-1080p - Remastered", "Unforgiven-part1", "Unforgiven-part2"), True),
+                                    ("Alien (1979)", ("Alien (1979) Bluray-1080p", "Alien 3"), False), ("Alien (1979)", ("Alien", "Aliens"), False),
+                                    ("Mickey Mouse", ("Short-part1", "Short-part2"), False), ("SubUrbia (1996)", ("SubUrbia (1997) WEBRip", "SubUrbia cd2"), False)):
+            assert main.one_movie(vids(folder, *stems)) is want, (folder, stems)
+        a, b = vids("Hallows (2010)", "Hallows-part1", "Hallows-part2")
+        a["ids"], b["ids"] = {"tmdb": "1"}, {"tmdb": "2"}
+        assert not main.one_movie([a, b])                                     # two films after all
+        # A loose movie: never its category folder.
+        loose = root / "Loose (2008).mkv"
+        loose.write_bytes(b"x")
+        main.index["items"].update({q["id"]: q for q in library.scan_movies_in(root, main.MOVIES_DIR)})
+        c = main.remove_check("movie:movies/Loose (2008).mkv")
+        assert not c["whole"] and c["count"] == 1
+        go("movie:movies/Loose (2008).mkv")
+        assert not loose.exists() and (root / "Heat (1995)").is_dir()
+
+        s = main.TV_DIR / "shows-horror/Doomed Show"                          # a show, in no Sonarr
+        (s / "Season 01").mkdir(parents=True)
+        (s / "Season 01/Doomed Show - S01E01 - x.mkv").write_bytes(b"x")
+        main.sync_folder("show", "shows-horror/Doomed Show")
+        assert go("show:shows-horror/Doomed Show")["ok"] and not s.exists() and (main.TV_DIR / "shows-horror/Chucky").is_dir()
+    finally:
+        stop1()
+        stop2()
+        ur.urlopen = stubbed
+        main.REMOVE_WAIT = wait
+        main.store["settings"]["arrs"] = []
+        keep.unlink()
+
+
 def test_title_files():
     """Any file in a title's folder can be deleted, and nothing outside it."""
     from fastapi import HTTPException
@@ -1164,6 +1308,7 @@ if __name__ == "__main__":
     test_auto_filter()
     test_replace()
     test_title_files()
+    test_remove()
     test_auto_fill()
     test_episode_titles()
     test_music()

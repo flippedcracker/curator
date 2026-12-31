@@ -28,8 +28,8 @@ def start(answers: dict):
 
         def change(self):
             """DELETE, PUT, POST: recorded with what was sent, and answered by answers["on change"]."""
-            path = self.path.split("?")[0].removeprefix("/api/v3/")
-            seen.append((self.command, path, self.sent))
+            path, _, query = self.path.removeprefix("/api/v3/").partition("?")
+            seen.append((self.command, path, self.sent or query or None))
             ok = self.headers.get("X-Api-Key") == KEY and answers.get("on change", lambda *a: False)(self.command, path, self.sent)
             self.send_response(200 if ok else 500)
             self.end_headers()

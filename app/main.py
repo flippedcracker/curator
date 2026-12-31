@@ -9,6 +9,7 @@ import logging
 import os
 import queue
 import secrets
+import shutil
 import threading
 import time
 from collections import deque
@@ -1173,15 +1174,16 @@ def arr_hook(request: Request, body: dict):
 
 
 # ------------------------------------------------------------------ the files in a title's folder
-def title_files(it):
+def title_files(it, alone=None):
     """(folder, whole, [{"path", "size", "modified", "kind"}]): every file in the title's own folder and below. When other
-    titles live in or under that folder, whole is False and only the files named after this one's video are listed."""
+    titles live in or under that folder, whole is False and only the files named after this one's video are listed.
+    alone: decided by the caller instead."""
     root = library_root(it["kind"])
     video = Path(it["file"]).name if it["kind"] == "movie" else None
     rel = Path(it["file"]).parent.as_posix() if video else it["file"]
     folder = root / rel
     with lock:
-        alone = rel != "." and not any(x["id"] != it["id"] and x["kind"] == it["kind"] and x["file"].startswith(rel + "/")
+        alone = alone if alone is not None else rel != "." and not any(x["id"] != it["id"] and x["kind"] == it["kind"] and x["file"].startswith(rel + "/")
                                        for x in index["items"].values())
     out = []
     for d, dirs, names in os.walk(folder):        # doesn't go into linked folders
@@ -1208,6 +1210,169 @@ def title_files(it):
 def get_title_files(id: str):
     folder, whole, files = title_files(get_item(id))
     return {"folder": folder.name, "whole": whole, "files": files}
+
+
+# ------------------------------------------------------------------ removing a title altogether
+PART = re.compile(r"[\s._-]*\b(?:part|pt|cd|disc|disk)[\s._-]*\d{1,2}$", re.I)
+
+
+def one_movie(items: list) -> bool:
+    """Are these videos of one folder surely the same movie, in parts or in several qualities? Either all are known
+    to be, or nothing says otherwise and the folder is "Title (Year)" with the files named after it, or alike but
+    for "part 1", "cd2"."""
+    ids = {known_ids(x).get("tmdb") for x in items}
+    if len(ids - {None}) > 1:
+        return False
+    if None not in ids:
+        return True
+    folder = Path(items[0]["file"]).parent.name.lower()
+    title = re.fullmatch(r"(.+?) \(\d{4}\)", folder)
+    if not title:
+        return False
+    stems = [Path(x["file"]).stem.strip().lower() for x in items]
+    return (len({PART.sub("", s) for s in stems}) == 1
+            or all(PART.sub("", s) == title[1] or s == folder or s.startswith(folder + " ") for s in stems))
+
+
+def removal_plan(item_id: str) -> dict:
+    """What removing a movie or show means, looked up anew. The whole folder goes only when it is surely this
+    title's own; otherwise just the files named after its video."""
+    it = get_item(item_id)
+    if it["kind"] == "artist":
+        raise HTTPException(400, "Only movies and shows can be removed")
+    movie = it["kind"] == "movie"
+    rel = Path(it["file"]).parent.as_posix() if movie else it["file"]
+    with lock:
+        inside = [x for x in index["items"].values() if x["kind"] == it["kind"] and x["id"] != it["id"] and x["file"].startswith(rel + "/")]
+    whole = not inside or (movie and all(Path(x["file"]).parent.as_posix() == rel for x in inside) and one_movie([it, *inside]))
+    if movie and "/" not in rel:
+        whole = False                         # a loose movie: its folder is a category, or the whole library
+    if not movie and not whole:
+        raise HTTPException(400, "Another show's folder is inside this one, so it can't be removed from here")
+    items = [it, *(inside if whole else [])]
+    for x in items:
+        cur = job_state["current"]
+        if (x["id"] in job_state["queued"] or (cur and cur[1] == x["id"]) or (wf and wf.job_of(x["id"]))
+                or (intros and any(intros.is_pending(e["path"]) for e in x.get("episodes") or []))):
+            raise HTTPException(409, "Curator is working on this title. Wait until it's done, or press Stop, then try again")
+    folder, _, files = title_files(it, whole)
+    if folder.is_symlink():
+        raise HTTPException(400, "This title's folder is a link to somewhere else, so it can't be removed from here")
+    entries = []
+    try:
+        for s, e, same in arrs.entries(it["kind"], *arr_key(it)):
+            now = arr.removal(s, e)
+            if now is None:
+                continue
+            if arr.tail(now["path"], 2) != arr.tail(e.get("path"), 2):
+                raise HTTPException(409, f"{s['name']} moved this title since the last scan. Scan the library first")
+            entries.append({**now, "server": s, "same": same, "bin": arr.recycle_bin(s)})
+    except arr.ArrError as e:
+        raise HTTPException(502, f"{e}. Nothing was removed, as it would come back from there")
+    kind = "radarr" if movie else "sonarr"
+    return {"it": it, "items": items, "rel": rel, "folder": folder, "whole": whole, "files": files, "size": sum(f["size"] for f in files),
+            "entries": entries, "unread": [v["name"] for v in arrs.view() if v["type"] == kind and (v["error"] or v["count"] is None)]}
+
+
+def forget_titles(items: list):
+    """Drop everything Curator keeps about titles that are gone."""
+    ids = [x["id"] for x in items]
+    if wf and items[0]["kind"] == "movie":
+        wf.forget(items)
+    with lock:
+        for x in items:
+            for d in (index["items"], store["matches"], store["replacing"], lengths):
+                d.pop(x["id"], None)
+            for e in x.get("episodes") or []:
+                if intros:
+                    intros.results.pop(e["path"], None)
+    if intros and items[0]["kind"] == "show":
+        intros._save()
+    save_index()
+    save_store()
+    save_lengths()
+    return ids
+
+
+REMOVE_WAIT = 30          # seconds Radarr or Sonarr get to delete the folder, before Curator does the rest
+
+
+def remove_title(item_id: str, count: int, size: int, others: list, exclude: bool) -> dict:
+    with replace_lock:
+        p = removal_plan(item_id)
+        it, folder = p["it"], p["folder"]
+        if (len(p["files"]), p["size"]) != (count, size):
+            raise HTTPException(409, "The files changed since you were asked, so nothing was removed. Look again")
+        done, waits, bins = [], False, []
+        for e in p["entries"]:
+            if not e["same"] and e["server"]["id"] not in others:
+                continue
+            files = p["whole"] or not e["same"]
+            try:
+                arr.remove(e["server"], e, files, exclude)
+            except arr.ArrError as x:
+                arrs.refresh_soon()
+                raise HTTPException(502, (f"Removed from {' and '.join(done)}, but then " if done else "Removing it failed: ")
+                                    + f"{x}. Curator deleted no files itself; try again")
+            done.append(e["server"]["name"])
+            if e["same"] and files:
+                waits = True
+                bins += [e["server"]["name"]] if e["bin"] else []
+        problems = []
+        if p["whole"]:
+            end = time.time() + REMOVE_WAIT
+            while waits and folder.exists() and time.time() < end:
+                time.sleep(0.25)
+            if folder.exists() and bins:      # deleting now would take the files from under it
+                problems.append(f"{bins[0]} is still moving the folder to its recycle bin")
+            elif folder.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    problems.append("some files couldn't be deleted")
+        else:
+            for f in p["files"]:
+                try:
+                    (folder / f["path"]).unlink(missing_ok=True)
+                except OSError as e:
+                    problems.append(f"{f['path']} couldn't be deleted ({e.strerror or e})")
+        arrs.refresh_soon()
+        if problems:
+            sync_folder(it["kind"], p["rel"])
+        else:
+            forget_titles(p["items"])
+        with lock:
+            if index["scanning"]:             # the running scan may have seen it before it went
+                hook_due[(it["kind"], p["rel"])] = time.time() + HOOK_WAIT
+                hook_wake.set()
+        text = f"{len(p['files'])} file(s) deleted" + (f", removed from {' and '.join(done)}" if done else "")
+        note(f"{it['name']}: removed ({text})" + (f". But {'; '.join(problems[:3])}" if problems else ""))
+        return {"ok": True, "removed_from": done, "problems": problems[:10]}
+
+
+@app.get("/api/title/remove")
+def remove_check(id: str):
+    """What would go, for the question before it."""
+    p = removal_plan(id)
+    movies = p["it"]["kind"] == "movie"
+    filters = [x for x in (wf.existing(i) for i in p["items"]) if x] if wf and movies else []
+    return {"folder": p["rel"], "whole": p["whole"], "count": len(p["files"]), "size": p["size"],
+            "videos": [f["path"] for f in p["files"] if f["kind"] in ("main", "video")],
+            "filters": [f["file"] for f in filters], "skips": sum(len(f.get("skips") or []) for f in filters), "unread": p["unread"],
+            "entries": [{"id": e["server"]["id"], "server": e["server"]["name"], "same": e["same"], "path": e["path"], "size": e["size"],
+                         "recycle_bin": e["bin"], "downloads": [q["title"] for q in e["downloads"]]} for e in p["entries"]]}
+
+
+class RemoveTitle(BaseModel):
+    id: str
+    count: int                    # as the question showed them
+    size: int
+    others: list[str] = []        # servers with another copy that should go too
+    exclude: bool = False         # keep import lists from adding it again
+
+
+@app.post("/api/title/remove")
+def remove(body: RemoveTitle):
+    return remove_title(body.id, body.count, body.size, body.others, body.exclude)
 
 
 class DeleteFile(BaseModel):

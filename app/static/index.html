@@ -111,6 +111,11 @@
   .path { overflow-wrap: anywhere; }
   .alert { position: relative; background: #2c1c1b; border-top: 1px solid #5c2f2c; color: #f0b7b2; padding: 10px 20px; }
   .alert .row-flex { margin-top: 8px; }
+  button.danger { background: #7d2f2a; border-color: var(--bad); color: #fff; } button.danger:hover:not(:disabled) { background: #97392f; }
+  #tRemove { display: inline-flex; align-items: center; gap: 6px; } #tRemove:hover { color: var(--bad); border-color: var(--bad); }
+  #rmDialog { background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(560px, calc(100vw - 32px)); box-sizing: border-box; }
+  #rmDialog::backdrop { background: #000a; } #rmDialog h3 { margin: 0 0 10px; font-size: 17px; text-transform: none; letter-spacing: 0; color: inherit; }
+  #rmDialog ul { margin: 0 0 12px; padding-left: 20px; } #rmDialog li { margin: 5px 0; overflow-wrap: anywhere; } #rmDialog label { display: flex; gap: 8px; margin: 8px 0; align-items: baseline; }
   #tTabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 -20px 18px; padding: 0 14px; overflow-x: auto;
            position: sticky; top: var(--hdr, 55px); background: var(--bg); z-index: 4; }
   #tTabs a { padding: 11px 10px; color: var(--dim); text-decoration: none; border-bottom: 2px solid transparent; white-space: nowrap; }
@@ -431,7 +436,7 @@
       </label>
       <h3 style="margin:8px 0 -6px">Radarr and Sonarr</h3>
       <div>
-        <p class="help" style="margin:0 0 8px">Each title's page then shows its status there and links to it. Curator only reads from them, except when you replace a damaged movie. The API key is under Settings → General in each one.</p>
+        <p class="help" style="margin:0 0 8px">Each title's page then shows its status there and links to it. Curator only reads from them, except when you replace a damaged movie or remove a title. The API key is under Settings → General in each one.</p>
         <div id="sArrs"></div>
         <div class="row-flex"><button id="sArrR">Add a Radarr</button><button id="sArrS">Add a Sonarr</button></div>
         <p class="help" style="margin:10px 0 0"><b>New files straight away.</b> Radarr and Sonarr can tell Curator when a file is imported, replaced, renamed or deleted, and Curator then scans just that title.
@@ -545,6 +550,10 @@
     <div id="wfZErr" class="sub" hidden>Couldn't read this frame.</div><button class="nav next" aria-label="Later">›</button></div>
   <div class="foot sub" id="wfZStep"></div>
 </div>
+<dialog id="rmDialog" aria-labelledby="rmTitle"><form method="dialog">
+  <h3 id="rmTitle"></h3><div id="rmBody"></div>
+  <div class="row-flex"><span class="spacer"></span><button value="cancel" autofocus>Cancel</button><button type="button" class="danger" id="rmGo"></button></div>
+</form></dialog>
 <div id="toast"></div>
 
 <script>
